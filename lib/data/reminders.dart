@@ -7,7 +7,8 @@ import 'package:sqflite/sqflite.dart';
 import 'package:timezone/timezone.dart' as tz;
 
 import '../models/calendar_event.dart';
-import '../widgets/event_list.dart' show clockText;
+import '../models/dates.dart' show dayOnly, isSameDay;
+import '../models/wording.dart' show clockText, dayHeading;
 import 'event_repository.dart';
 import 'settings_repository.dart';
 
@@ -43,6 +44,8 @@ class Reminders {
   final Map<String, int> _minutes = {};
   FlutterLocalNotificationsPlugin? _plugin;
   Timer? _pending;
+  bool _scheduling = false;
+  bool _scheduleAgain = false;
 
   int? minutesFor(String eventId) => _minutes[eventId];
 
@@ -60,7 +63,9 @@ class Reminders {
       );
       _plugin = plugin;
       repo.addListener(_rescheduleSoon);
-      await _reschedule();
+      // Not waited for: with many reminders it takes a moment, and the
+      // calendar opens after this returns.
+      unawaited(_reschedule());
     } catch (_) {
       // Without notifications the calendar still works; reminders stay
       // stored for when they can be shown again.
@@ -68,7 +73,9 @@ class Reminders {
   }
 
   /// Sets or, with null, removes [eventId]'s reminder. The first reminder
-  /// asks Android for permission to notify.
+  /// asks Android for permission to notify. A refusal, or anything else
+  /// Android has against it, doesn't fail this: the reminder is stored,
+  /// and works once it may.
   Future<void> set(String eventId, int? minutes) async {
     if (!supported || _minutes[eventId] == minutes) return;
     if (minutes == null) {
@@ -78,9 +85,13 @@ class Reminders {
       _minutes[eventId] = minutes;
       await _db.insert('reminders', {'event_id': eventId, 'minutes': minutes},
           conflictAlgorithm: ConflictAlgorithm.replace);
-      await _android?.requestNotificationsPermission();
+      try {
+        await _android?.requestNotificationsPermission();
+      } catch (_) {
+        // Already asking, say.
+      }
     }
-    await _reschedule();
+    unawaited(_reschedule());
   }
 
   AndroidFlutterLocalNotificationsPlugin? get _android =>
@@ -104,7 +115,27 @@ class Reminders {
             start.minute - minutes);
   }
 
+  /// Hands Android the reminders afresh. One run at a time: two at once
+  /// would undo and overwrite each other's, leaving a mix of old and new.
+  /// Asked for again meanwhile, it runs once more at the end.
   Future<void> _reschedule() async {
+    _scheduleAgain = true;
+    if (_scheduling) return;
+    _scheduling = true;
+    try {
+      while (_scheduleAgain) {
+        _scheduleAgain = false;
+        await _scheduleAll();
+      }
+    } catch (_) {
+      // Android refused one. Tried again with the next change, and the
+      // next time Klhyeti opens.
+    } finally {
+      _scheduling = false;
+    }
+  }
+
+  Future<void> _scheduleAll() async {
     final plugin = _plugin;
     if (plugin == null) return;
     final now = DateTime.now();
@@ -119,11 +150,13 @@ class Reminders {
             where: 'event_id = ?', whereArgs: [entry.key]);
         continue;
       }
-      // A day's margin either side: a reminder can come a day before.
+      // From the start of today, since an all-day event's reminder counts
+      // from there, and to a little past the end, since a reminder can
+      // come a day before.
       final dates = event.rrule == null
           ? [event]
           : event.occurrencesOverlapping(
-              now, until.add(const Duration(days: 2)));
+              dayOnly(now), until.add(const Duration(days: 2)));
       for (final date in dates) {
         final at = dueAt(date, entry.value);
         if (at.isAfter(now) && at.isBefore(until)) due.add((at, date));
@@ -140,7 +173,7 @@ class Reminders {
       await plugin.zonedSchedule(
         id: id++,
         title: event.title,
-        body: _body(event, twentyFour),
+        body: _body(event, at, twentyFour),
         scheduledDate: tz.TZDateTime.from(at, tz.UTC),
         notificationDetails: _details,
         androidScheduleMode: exact
@@ -150,12 +183,16 @@ class Reminders {
     }
   }
 
-  static String _body(CalendarEvent event, bool twentyFour) {
+  /// When and where. The day is named when the reminder, shown [at], comes
+  /// on an earlier one: "09:00–10:00" alone would read as today.
+  static String _body(CalendarEvent event, DateTime at, bool twentyFour) {
     final start = event.startAt.toLocal();
     final end = event.endAt.toLocal();
-    final when = event.allDay
-        ? 'All day, ${start.day}/${start.month}'
+    final hours = event.allDay
+        ? 'All day'
         : '${clockText(start, twentyFour)}–${clockText(end, twentyFour)}';
+    final when =
+        isSameDay(at, start) ? hours : '$hours, ${dayHeading(start)}';
     final location = event.location;
     return location == null || location.isEmpty ? when : '$when · $location';
   }

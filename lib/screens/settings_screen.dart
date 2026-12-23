@@ -40,18 +40,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
         child: ListView(
           children: [
             sectionLabel(c, 'Appearance'),
-            tapRow(
+            cycleRow<ThemeMode>(
               c,
               title: 'Theme',
-              value: switch (s.themeMode) {
-                ThemeMode.light => 'Light',
-                ThemeMode.dark => 'Dark',
-                ThemeMode.system => 'Follow the system',
+              value: s.themeMode,
+              options: const {
+                ThemeMode.system: 'System',
+                ThemeMode.light: 'Light',
+                ThemeMode.dark: 'Dark',
               },
-              onTap: _pickTheme,
+              onChanged: (value) async {
+                await s.setThemeMode(value);
+                if (mounted) setState(() {});
+              },
             ),
             sectionLabel(c, 'Calendar'),
-            _segmentedRow<bool>(
+            pairRow<bool>(
               c,
               title: 'Week starts on',
               value: s.weekStartsMonday,
@@ -61,7 +65,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 if (mounted) setState(() {});
               },
             ),
-            _segmentedRow<bool>(
+            pairRow<bool>(
               c,
               title: 'Months',
               subtitle: s.continuousMonths
@@ -77,7 +81,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             // Direction only means something when a gesture turns a page;
             // continuous scrolling simply follows the finger or wheel.
             if (!s.continuousMonths)
-              _segmentedRow<bool>(
+              pairRow<bool>(
                 c,
                 title: 'Paging direction',
                 subtitle: s.reverseMonthScroll
@@ -93,22 +97,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
             switchRow(
               c,
               title: 'Colour Saturdays and Sundays',
-              subtitle: 'Sundays vermilion, Saturdays indigo',
               value: s.colourWeekends,
               onChanged: (value) async {
                 await s.setColourWeekends(value);
-                setState(() {});
+                if (mounted) setState(() {});
               },
             ),
-            tapRow(
+            cycleRow<bool?>(
               c,
               title: 'Time format',
-              value: switch (s.use24HourTime) {
-                true => '24-hour',
-                false => '12-hour',
-                null => 'Follow the system',
+              value: s.use24HourTime,
+              options: const {
+                null: 'System',
+                true: '24-hour',
+                false: '12-hour',
               },
-              onTap: _pickTimeFormat,
+              onChanged: (value) async {
+                await s.setUse24HourTime(value);
+                if (mounted) setState(() {});
+              },
             ),
             tapRow(
               c,
@@ -134,7 +141,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             tapRow(
               c,
-              title: 'Paired devices and sync files',
+              // The same name as the screen it opens.
+              title: 'Sync',
               value: '',
               onTap: () => Navigator.of(context).push(
                 MaterialPageRoute<void>(
@@ -149,8 +157,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
             switchRow(
               c,
               title: 'Automatic sync',
-              subtitle: 'With paired devices, when Klhyeti opens and '
-                  'after each change',
               value: s.autoSync,
               onChanged: (value) async {
                 await s.setAutoSync(value);
@@ -174,26 +180,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       color: c.ink,
                     ),
                   ),
-                  const SizedBox(height: Insets.xs),
-                  Text(
-                    'A reconstructed Proto-Indo-European '
-                    'zero-grade -yé- present of '
-                    '*kelh₁- "to call", the root behind Latin calāre, '
-                    'Kalendae, and eventually English "calendar".',
-                    style: TextStyle(fontSize: 13, color: c.ink2, height: 1.4),
-                  ),
-                  const SizedBox(height: Insets.md),
-                  Text(
-                    'Klhyeti never connects to the internet. It uses the '
-                    'local network only to pair and sync devices.',
-                    style: TextStyle(fontSize: 13, color: c.ink2, height: 1.4),
-                  ),
                   const SizedBox(height: Insets.md),
                   Text(
                     'Free software under the GNU General Public License, '
                     'version 3 or later.\n'
                     'github.com/inoihprojects/klhyeti',
-                    style: TextStyle(fontSize: 13, color: c.ink3, height: 1.4),
+                    style: TextStyle(fontSize: 13, color: c.ink2, height: 1.4),
                   ),
                 ],
               ),
@@ -202,99 +194,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
         ),
       ),
     );
-  }
-
-  /// A setting with two values, both shown at once: the choice is visible
-  /// without opening anything. A tap anywhere on the control flips it,
-  /// including on the side already chosen, so it works like a switch.
-  Widget _segmentedRow<T>(
-    KlhyetiColors c, {
-    required String title,
-    String? subtitle,
-    required T value,
-    required Map<T, String> options,
-    required ValueChanged<T> onChanged,
-  }) {
-    return Padding(
-      padding:
-          const EdgeInsets.symmetric(horizontal: Insets.md, vertical: Insets.sm),
-      child: Row(
-        children: [
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(title, style: TextStyle(fontSize: 15, color: c.ink)),
-                if (subtitle != null)
-                  Text(subtitle,
-                      style: TextStyle(fontSize: 13, color: c.ink3)),
-              ],
-            ),
-          ),
-          const SizedBox(width: Insets.sm),
-          SegmentedButton<T>(
-            segments: [
-              for (final entry in options.entries)
-                ButtonSegment<T>(value: entry.key, label: Text(entry.value)),
-            ],
-            selected: {value},
-            showSelectedIcon: false,
-            // Tapping the chosen side would normally do nothing. Allowing
-            // an empty selection turns that tap into an empty set, which
-            // is read here as "the other one".
-            emptySelectionAllowed: true,
-            onSelectionChanged: (selection) => onChanged(
-              selection.isEmpty
-                  ? options.keys.firstWhere((key) => key != value)
-                  : selection.first,
-            ),
-            style: SegmentedButton.styleFrom(
-              foregroundColor: c.ink2,
-              selectedForegroundColor: c.bg,
-              selectedBackgroundColor: c.ink,
-              side: BorderSide(color: c.line),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(Radii.cell),
-              ),
-              textStyle:
-                  const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _pickTheme() async {
-    final chosen = await chooseOne<ThemeMode>(
-      context,
-      title: 'Theme',
-      options: const {
-        ThemeMode.system: 'Follow the system',
-        ThemeMode.light: 'Light',
-        ThemeMode.dark: 'Dark',
-      },
-      current: s.themeMode,
-    );
-    if (chosen == null) return;
-    await s.setThemeMode(chosen.$1);
-    if (mounted) setState(() {});
-  }
-
-  Future<void> _pickTimeFormat() async {
-    final chosen = await chooseOne<bool?>(
-      context,
-      title: 'Time format',
-      options: const {
-        null: 'Follow the system',
-        true: '24-hour',
-        false: '12-hour',
-      },
-      current: s.use24HourTime,
-    );
-    if (chosen == null) return;
-    await s.setUse24HourTime(chosen.$1);
-    if (mounted) setState(() {});
   }
 
   Future<void> _editDeviceName() async {

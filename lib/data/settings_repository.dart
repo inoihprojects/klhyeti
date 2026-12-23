@@ -26,8 +26,14 @@ class SettingsRepository extends ChangeNotifier {
   bool get colourWeekends => _colourWeekends;
 
   /// False: scrolling down or swiping left goes to the next month. True
-  /// flips both, for people whose system scrolls the other way.
+  /// flips both, for people whose system scrolls the other way. Settings
+  /// offers it with paged months only.
   bool get reverseMonthScroll => _reverseMonthScroll;
+
+  /// Whether a swipe or the wheel turns pages the other way round: the
+  /// month view when paged, and the year view, which pages the same way.
+  /// With continuous months the choice is hidden, so it doesn't apply.
+  bool get pagingReversed => !continuousMonths && _reverseMonthScroll;
 
   /// True: weeks scroll continuously, with no month boundaries. False:
   /// one month at a time. Phones default to continuous, where a thumb

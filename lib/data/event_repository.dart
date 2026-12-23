@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 
 import '../models/calendar_event.dart';
+import '../models/dates.dart';
 import '../models/revision.dart';
 import 'app_database.dart';
 
@@ -75,18 +76,39 @@ class EventRepository extends ChangeNotifier {
     final DateTime end = DateTime(day.year, day.month, day.day + 1);
     final rows = await _database.query(
       'events',
-      where: 'deleted = 0 AND rrule IS NULL AND start_at < ? AND end_at > ?',
-      whereArgs: [
-        end.toUtc().millisecondsSinceEpoch,
-        start.toUtc().millisecondsSinceEpoch,
-      ],
+      where: 'deleted = 0 AND rrule IS NULL AND $_overlaps',
+      whereArgs: _overlapArgs(start, end),
     );
     final events = rows.map(CalendarEvent.fromDbMap).toList();
     for (final series in await _repeatingStartedBefore(end)) {
       events.addAll(series.occurrencesOverlapping(start, end));
     }
-    events.sort((a, b) => a.startAt.compareTo(b.startAt));
+    events.sort(_inDayOrder);
     return events;
+  }
+
+  /// All-day events first, then by start. Titles and ids settle a tie, so
+  /// a day reads the same every time and on every device.
+  static int _inDayOrder(CalendarEvent a, CalendarEvent b) {
+    if (a.allDay != b.allDay) return a.allDay ? -1 : 1;
+    for (final int order in [
+      a.startAt.compareTo(b.startAt),
+      a.title.compareTo(b.title),
+    ]) {
+      if (order != 0) return order;
+    }
+    return a.id.compareTo(b.id);
+  }
+
+  /// One-off events touching [start, end): those that begin before its end
+  /// and finish after its start, or, with no length, begin inside it. The
+  /// same rule as [daysTouched], in SQL.
+  static const String _overlaps = 'start_at < ? AND '
+      '(end_at > ? OR (end_at <= start_at AND start_at >= ?))';
+
+  static List<int> _overlapArgs(DateTime start, DateTime end) {
+    final int from = start.toUtc().millisecondsSinceEpoch;
+    return [end.toUtc().millisecondsSinceEpoch, from, from];
   }
 
   /// Repeating events whose first date starts before [end]: the only ones
@@ -100,55 +122,101 @@ class EventRepository extends ChangeNotifier {
     return rows.map(CalendarEvent.fromDbMap).toList();
   }
 
-  /// How many events start on each local day in [rangeStart, rangeEnd).
-  /// Keys are local midnight, so they can be compared to a calendar cell.
+  /// How many events touch each local day in [rangeStart, rangeEnd), by
+  /// the same rule as [eventsForDay], so a day's dots always match the
+  /// list shown when it is tapped. Keys are local midnight, so they can be
+  /// compared to a calendar cell.
   Future<Map<DateTime, int>> eventCountsInRange(
       DateTime rangeStart, DateTime rangeEnd) async {
-    final rows = await _database.query(
-      'events',
-      columns: ['start_at'],
-      where: 'deleted = 0 AND rrule IS NULL AND start_at >= ? AND start_at < ?',
-      whereArgs: [
-        rangeStart.toUtc().millisecondsSinceEpoch,
-        rangeEnd.toUtc().millisecondsSinceEpoch,
-      ],
-    );
-    final starts = [
-      for (final row in rows)
-        DateTime.fromMillisecondsSinceEpoch(row['start_at']! as int,
-            isUtc: true),
-      for (final series in await _repeatingStartedBefore(rangeEnd))
-        for (final date in series.occurrencesOverlapping(rangeStart, rangeEnd))
-          if (!date.startAt.isBefore(rangeStart.toUtc())) date.startAt,
-    ];
-    final counts = <DateTime, int>{};
-    for (final utc in starts) {
-      final dt = utc.toLocal();
-      final day = DateTime(dt.year, dt.month, dt.day);
-      counts[day] = (counts[day] ?? 0) + 1;
-    }
-    return counts;
+    return (await dayMarksInRange(rangeStart, rangeEnd)).counts;
   }
 
-  Future<CalendarEvent?> getById(String id) async {
-    final rows = await _database.query('events', where: 'id = ?', whereArgs: [id]);
-    if (rows.isEmpty) return null;
-    return CalendarEvent.fromDbMap(rows.first);
+  /// [eventCountsInRange], plus where events lasting more than one day
+  /// run: each day they cover, and whether the stretch carries on from the
+  /// day before and into the day after. [rangeStart] and [rangeEnd] are
+  /// local midnights.
+  Future<({Map<DateTime, int> counts, Map<DateTime, DaySpan> spans})>
+      dayMarksInRange(DateTime rangeStart, DateTime rangeEnd) async {
+    final rows = await _database.query(
+      'events',
+      columns: ['start_at', 'end_at'],
+      where: 'deleted = 0 AND rrule IS NULL AND $_overlaps',
+      whereArgs: _overlapArgs(rangeStart, rangeEnd),
+    );
+    final times = <(DateTime, DateTime)>[
+      for (final row in rows)
+        (
+          DateTime.fromMillisecondsSinceEpoch(row['start_at']! as int,
+              isUtc: true),
+          DateTime.fromMillisecondsSinceEpoch(row['end_at']! as int,
+              isUtc: true),
+        ),
+      for (final series in await _repeatingStartedBefore(rangeEnd))
+        for (final date in series.occurrencesOverlapping(rangeStart, rangeEnd))
+          (date.startAt, date.endAt),
+    ];
+
+    final DateTime firstDay = dayOnly(rangeStart);
+    final counts = <DateTime, int>{};
+    final spans = <DateTime, DaySpan>{};
+    for (final (start, end) in times) {
+      final (DateTime first, DateTime last) = daysTouched(start, end);
+      // Component arithmetic, not Duration: a daylight-saving day can be
+      // 23 or 25 hours long.
+      for (DateTime day = first.isBefore(firstDay) ? firstDay : first;
+          !day.isAfter(last) && day.isBefore(rangeEnd);
+          day = DateTime(day.year, day.month, day.day + 1)) {
+        counts[day] = (counts[day] ?? 0) + 1;
+        if (!last.isAfter(first)) continue;
+        final DaySpan? before = spans[day];
+        spans[day] = DaySpan(
+          fromBefore: (before?.fromBefore ?? false) || day.isAfter(first),
+          intoAfter: (before?.intoAfter ?? false) || day.isBefore(last),
+        );
+      }
+    }
+    return (counts: counts, spans: spans);
   }
+
+  Future<CalendarEvent?> getById(String id) => _find(_database, id);
+
+  // --- Reading and writing one event ------------------------------------
+  //
+  // Each takes the database or a transaction on it. Inside a transaction
+  // only the transaction may be used: the database itself waits for it.
+
+  static Future<CalendarEvent?> _find(DatabaseExecutor db, String id) async {
+    final rows = await db.query('events', where: 'id = ?', whereArgs: [id]);
+    return rows.isEmpty ? null : CalendarEvent.fromDbMap(rows.first);
+  }
+
+  static Future<void> _write(DatabaseExecutor db, CalendarEvent event) async {
+    await db.insert('events', _row(event),
+        conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  /// A device running an older version may still send deleted events with
+  /// their old content attached; that is never stored.
+  static Map<String, Object?> _row(CalendarEvent event) =>
+      (event.deleted ? event.asTombstone() : event).toDbMap();
 
   // --- Writes from the UI ---------------------------------------------
 
-  /// Returns the new event's id.
-  Future<String> createEvent({
+  void _edited() {
+    edits.value++;
+    notifyListeners();
+  }
+
+  CalendarEvent _newEvent({
     required String title,
     String? description,
     String? location,
     required DateTime startAt,
     required DateTime endAt,
-    bool allDay = false,
+    required bool allDay,
     String? rrule,
-  }) async {
-    final event = CalendarEvent(
+  }) {
+    return CalendarEvent(
       id: newUuid(),
       title: title,
       description: description,
@@ -161,20 +229,31 @@ class EventRepository extends ChangeNotifier {
       rev: newRevision(),
       rrule: rrule,
     );
-    await _database.insert('events', event.toDbMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  /// Returns the new event's id.
+  Future<String> createEvent({
+    required String title,
+    String? description,
+    String? location,
+    required DateTime startAt,
+    required DateTime endAt,
+    bool allDay = false,
+    String? rrule,
+  }) async {
+    final event = _newEvent(
+      title: title,
+      description: description,
+      location: location,
+      startAt: startAt,
+      endAt: endAt,
+      allDay: allDay,
+      rrule: rrule,
+    );
+    await _write(_database, event);
     _edited();
     return event.id;
   }
-
-  void _edited() {
-    edits.value++;
-    notifyListeners();
-  }
-
-  /// For the sync layer, once a sync has written events: one redraw for
-  /// the lot rather than one per event.
-  void markSynced() => notifyListeners();
 
   /// Rebuilds the row from scratch rather than using [CalendarEvent.copyWith]
   /// so that clearing a field (e.g. deleting the description) actually
@@ -190,53 +269,55 @@ class EventRepository extends ChangeNotifier {
     required bool allDay,
     String? rrule,
   }) async {
-    final updated = CalendarEvent(
-      id: existing.id,
-      title: title,
-      description: description,
-      location: location,
-      startAt: startAt,
-      endAt: endAt,
-      allDay: allDay,
-      updatedAt: DateTime.now().toUtc(),
-      deleted: false,
-      originDeviceId: deviceId,
-      rev: newRevision(),
-      history: existing.historyForNextEdit(),
-      rrule: rrule,
-      // Skipped dates belong to a schedule; a one-off has none.
-      exdates: rrule == null ? const [] : existing.exdates,
+    await _write(
+      _database,
+      CalendarEvent(
+        id: existing.id,
+        title: title,
+        description: description,
+        location: location,
+        startAt: startAt,
+        endAt: endAt,
+        allDay: allDay,
+        updatedAt: DateTime.now().toUtc(),
+        originDeviceId: deviceId,
+        rev: newRevision(),
+        history: existing.historyForNextEdit(),
+        rrule: rrule,
+        // Skipped dates belong to a schedule; a one-off has none.
+        exdates: rrule == null ? const [] : existing.exdates,
+      ),
     );
-    await _database.insert('events', updated.toDbMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace);
     _edited();
   }
 
   /// Leaves the date [day] (yyyymmdd) out of the repeating event [id]:
   /// deleting that one date. An edit of the schedule, so it syncs.
   Future<void> skipDate(String id, int day) async {
-    final series = await getById(id);
-    if (series == null || series.deleted || series.exdates.contains(day)) {
-      return;
-    }
-    await _database.insert(
-      'events',
-      series
-          .copyWith(
-            exdates: [...series.exdates, day]..sort(),
-            updatedAt: DateTime.now().toUtc(),
-            originDeviceId: deviceId,
-            rev: newRevision(),
-            history: series.historyForNextEdit(),
-          )
-          .toDbMap(),
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+    await _database.transaction((txn) => _skip(txn, id, day));
     _edited();
   }
 
+  Future<void> _skip(DatabaseExecutor db, String id, int day) async {
+    final series = await _find(db, id);
+    if (series == null || series.deleted || series.exdates.contains(day)) {
+      return;
+    }
+    await _write(
+      db,
+      series.copyWith(
+        exdates: [...series.exdates, day]..sort(),
+        updatedAt: DateTime.now().toUtc(),
+        originDeviceId: deviceId,
+        rev: newRevision(),
+        history: series.historyForNextEdit(),
+      ),
+    );
+  }
+
   /// Changes one date of a repeating event: that date is left out of the
-  /// schedule and becomes an event of its own, with the values given.
+  /// schedule and becomes an event of its own, with the values given. Both
+  /// or neither: cut off between the two, the date would be lost.
   /// Returns that event's id.
   Future<String> detachDate(
     String id,
@@ -248,8 +329,7 @@ class EventRepository extends ChangeNotifier {
     required DateTime endAt,
     required bool allDay,
   }) async {
-    await skipDate(id, day);
-    return createEvent(
+    final event = _newEvent(
       title: title,
       description: description,
       location: location,
@@ -257,6 +337,12 @@ class EventRepository extends ChangeNotifier {
       endAt: endAt,
       allDay: allDay,
     );
+    await _database.transaction((txn) async {
+      await _skip(txn, id, day);
+      await _write(txn, event);
+    });
+    _edited();
+    return event.id;
   }
 
   /// Soft-delete: keeps the row as a tombstone so the deletion can be
@@ -264,74 +350,89 @@ class EventRepository extends ChangeNotifier {
   Future<void> softDelete(String id) async {
     final existing = await getById(id);
     if (existing == null) return;
-    final tombstoned = existing.asTombstone(
-      updatedAt: DateTime.now().toUtc(),
-      originDeviceId: deviceId,
-      rev: newRevision(),
-      history: existing.historyForNextEdit(),
+    await _write(
+      _database,
+      existing.asTombstone(
+        updatedAt: DateTime.now().toUtc(),
+        originDeviceId: deviceId,
+        rev: newRevision(),
+        history: existing.historyForNextEdit(),
+      ),
     );
-    await _database.insert('events', tombstoned.toDbMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace);
     _edited();
   }
 
   // --- Used by the sync layer -------------------------------------------
 
-  /// Everything, tombstones included — see ARCHITECTURE.md for why file
-  /// sync just exports the full dataset instead of an incremental delta.
+  /// Everything, tombstones included — see ARCHITECTURE.md for why a sync
+  /// sends the full dataset instead of an incremental delta.
   Future<List<CalendarEvent>> allEventsForExport() async {
     final rows = await _database.query('events');
     return rows.map(CalendarEvent.fromDbMap).toList();
   }
 
-  /// Writes an event exactly as given, revision and all — used when a sync
-  /// takes another device's version. Doesn't notify: the sync does that
-  /// once at the end ([markSynced]).
-  Future<void> applyIncoming(CalendarEvent event) async {
-    // A peer running an older version may still send tombstones with their
-    // old content attached; never store that.
-    final toStore = event.deleted ? event.asTombstone() : event;
-    await _database.insert('events', toStore.toDbMap(),
-        conflictAlgorithm: ConflictAlgorithm.replace);
+  /// Writes an event exactly as given, revision and all.
+  Future<void> applyIncoming(CalendarEvent event) => _write(_database, event);
+
+  /// What a sync does to the events here. [decide] is given every event
+  /// held here, by id, and returns the versions to store.
+  ///
+  /// All in one transaction: a sync that is cut off leaves nothing half
+  /// done, and an edit saved here at the same moment falls either before
+  /// it, and is judged like the rest, or after it, never in between, where
+  /// it would be overwritten unseen. It is also far quicker than an event
+  /// at a time when a device syncs for the first time.
+  ///
+  /// Listeners are told once, at the end, and only if something was
+  /// stored. It doesn't count as an edit (see [edits]).
+  Future<void> applySync(
+      List<CalendarEvent> Function(Map<String, CalendarEvent> held)
+          decide) async {
+    final int stored = await _database.transaction((txn) async {
+      final held = <String, CalendarEvent>{
+        for (final row in await txn.query('events'))
+          row['id']! as String: CalendarEvent.fromDbMap(row),
+      };
+      final List<CalendarEvent> versions = decide(held);
+      final batch = txn.batch();
+      for (final event in versions) {
+        batch.insert('events', _row(event),
+            conflictAlgorithm: ConflictAlgorithm.replace);
+      }
+      await batch.commit(noResult: true);
+      return versions.length;
+    });
+    if (stored > 0) notifyListeners();
   }
 
   /// Settles a conflict: [keep]'s content, as a new revision made on top
   /// of both [keep] and [other], so that whichever of the two a device
   /// holds, it takes this one as newer and doesn't ask again.
+  ///
+  /// If the event here is no longer either of the two (it changed while
+  /// the person was choosing), nothing is written: the choice was made
+  /// without seeing that change. The next sync finds the conflict again.
   Future<void> resolveConflict({
     required CalendarEvent keep,
     required CalendarEvent other,
   }) async {
-    final settled = keep.copyWith(
-      updatedAt: DateTime.now().toUtc(),
-      originDeviceId: deviceId,
-      rev: newRevision(),
-      history: mergeHistories([
-        [keep.rev, other.rev],
-        keep.history,
-        other.history,
-      ]),
-    );
-    await applyIncoming(settled);
+    await _database.transaction((txn) async {
+      final String? rev = (await _find(txn, keep.id))?.rev;
+      if (rev != keep.rev && rev != other.rev) return;
+      await _write(
+        txn,
+        keep.copyWith(
+          updatedAt: DateTime.now().toUtc(),
+          originDeviceId: deviceId,
+          rev: newRevision(),
+          history: mergeHistories([
+            [keep.rev, other.rev],
+            keep.history,
+            other.history,
+          ]),
+        ),
+      );
+    });
     _edited();
-  }
-
-  /// Two devices made the same edit independently, so the content agrees
-  /// but the revisions don't. Both devices settle on the same one of the
-  /// two (the lower id, a choice each makes alike without asking the
-  /// other) with the other in its history. Once they have synced both
-  /// ways they hold the same revision again, and later edits on either
-  /// are recognised as newer. Not an edit: nothing anyone can see changes.
-  Future<void> absorb(CalendarEvent local, CalendarEvent incoming) async {
-    final bool keepLocal = local.rev.compareTo(incoming.rev) < 0;
-    final winner = keepLocal ? local : incoming;
-    final loser = keepLocal ? incoming : local;
-    await applyIncoming(winner.copyWith(
-      history: mergeHistories([
-        winner.history,
-        [loser.rev],
-        loser.history,
-      ]),
-    ));
   }
 }

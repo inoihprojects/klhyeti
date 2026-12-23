@@ -67,15 +67,12 @@ class CalendarEvent {
         history,
       ]);
 
+  /// A new version of this event. Optional fields can't be cleared this
+  /// way (null means "as it was"): EventRepository.updateEvent builds an
+  /// edited event from scratch instead.
   CalendarEvent copyWith({
     String? title,
-    String? description,
-    String? location,
-    DateTime? startAt,
-    DateTime? endAt,
-    bool? allDay,
     DateTime? updatedAt,
-    bool? deleted,
     String? originDeviceId,
     String? rev,
     List<String>? history,
@@ -84,13 +81,13 @@ class CalendarEvent {
     return CalendarEvent(
       id: id,
       title: title ?? this.title,
-      description: description ?? this.description,
-      location: location ?? this.location,
-      startAt: startAt ?? this.startAt,
-      endAt: endAt ?? this.endAt,
-      allDay: allDay ?? this.allDay,
+      description: description,
+      location: location,
+      startAt: startAt,
+      endAt: endAt,
+      allDay: allDay,
       updatedAt: updatedAt ?? this.updatedAt,
-      deleted: deleted ?? this.deleted,
+      deleted: deleted,
       originDeviceId: originDeviceId ?? this.originDeviceId,
       rev: rev ?? this.rev,
       history: history ?? this.history,
@@ -108,7 +105,12 @@ class CalendarEvent {
     final rule = recurrence;
     if (rule == null) return;
     final start = startAt.toLocal();
-    final Duration length = endAt.difference(startAt);
+    // An end before the start (which 1.1 could save for an all-day event)
+    // is read as no length at all: the date still shows, on its first day,
+    // so it can be opened, fixed or deleted.
+    final Duration difference = endAt.difference(startAt);
+    final Duration length =
+        difference.isNegative ? Duration.zero : difference;
     // A date that starts up to [length] before [from] can still reach it.
     final reach = from.subtract(length);
     for (final day in rule.datesBetween(
@@ -121,7 +123,10 @@ class CalendarEvent {
       final begins =
           DateTime(day.year, day.month, day.day, start.hour, start.minute);
       final ends = begins.add(length);
-      if (!begins.isBefore(to) || !ends.isAfter(from)) continue;
+      // A date with no length is on the day it begins.
+      final bool reaches = ends.isAfter(from) ||
+          (length == Duration.zero && !begins.isBefore(from));
+      if (!begins.isBefore(to) || !reaches) continue;
       yield CalendarEvent(
         id: id,
         title: title,

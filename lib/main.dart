@@ -7,6 +7,7 @@
 // option) any later version. It is distributed WITHOUT ANY WARRANTY; see
 // the GNU General Public License (LICENSE in this repository) for details.
 
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/gestures.dart';
@@ -41,11 +42,16 @@ Future<void> main() async {
     settings: settings,
     peers: PeerRepository(repo.database),
   );
-  await sync.start();
 
+  // Before the calendar shows: an event opened in the first instant has
+  // its reminder to show.
   final reminders =
       Reminders(repo.database, repo: repo, settings: settings);
   await reminders.start();
+
+  // Not waited for. The network can take its time: with the port taken by
+  // another program, listening is tried for three seconds.
+  unawaited(sync.start());
 
   runApp(KlhyetiApp(
     repo: repo,
@@ -127,7 +133,11 @@ class _KlhyetiAppState extends State<KlhyetiApp> with WidgetsBindingObserver {
         theme: buildKlhyetiTheme(Brightness.light),
         darkTheme: buildKlhyetiTheme(Brightness.dark),
         themeMode: settings.themeMode,
-        themeAnimationDuration: Motion.theme,
+        // Read here because MediaQuery doesn't exist yet above the app.
+        themeAnimationDuration: WidgetsBinding.instance.platformDispatcher
+                .accessibilityFeatures.disableAnimations
+            ? Duration.zero
+            : Motion.theme,
         themeAnimationCurve: Curves.easeInOut,
         navigatorKey: _navigator,
         // Above the navigator, so the back button works on every screen

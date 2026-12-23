@@ -2,6 +2,7 @@
 // pinning down: off-by-one here means every date in the app is wrong.
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:klhyeti/models/wording.dart';
 import 'package:klhyeti/widgets/month_grid.dart';
 
 void main() {
@@ -49,11 +50,22 @@ void main() {
   });
 
   test('weekday headers follow the week-start setting', () {
-    expect(weekdayHeaders(false).first, 'SUN');
-    expect(weekdayHeaders(false).last, 'SAT');
-    expect(weekdayHeaders(true).first, 'MON');
-    expect(weekdayHeaders(true).last, 'SUN');
+    expect(weekdayHeaders(false).first, 'Sun');
+    expect(weekdayHeaders(false).last, 'Sat');
+    expect(weekdayHeaders(true).first, 'Mon');
+    expect(weekdayHeaders(true).last, 'Sun');
     expect(weekdayHeaders(true), hasLength(7));
+  });
+
+  test('each column knows its weekday, for the weekend colours', () {
+    for (final mondayStart in [true, false]) {
+      final labels = weekdayHeaders(mondayStart);
+      for (int col = 0; col < 7; col++) {
+        final int weekday = weekdayOfColumn(col, mondayStart);
+        expect(labels[col], weekdayNames[weekday - 1].substring(0, 3),
+            reason: 'column $col, mondayStart=$mondayStart');
+      }
+    }
   });
 
   test('isSameDay ignores the time of day', () {

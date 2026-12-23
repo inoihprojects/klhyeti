@@ -6,10 +6,11 @@ import '../data/event_repository.dart';
 import '../data/reminders.dart';
 import '../data/settings_repository.dart';
 import '../models/calendar_event.dart';
+import '../models/dates.dart' show dayOnly;
 import '../models/recurrence.dart';
+import '../models/wording.dart';
 import '../theme/tokens.dart';
-import '../widgets/event_list.dart'
-    show clockText, dayHeading, formatTimeOfDay, ordinal;
+import '../widgets/event_list.dart' show formatTimeOfDay;
 import '../widgets/settings_rows.dart' show chooseOne;
 import '../widgets/tap_fade.dart';
 import '../widgets/wheel_time_picker.dart';
@@ -68,6 +69,10 @@ class _EventEditScreenState extends State<EventEditScreen> {
 
   /// Minutes before (see Reminders); null for none.
   int? _reminder;
+
+  /// From the moment something is being written until this screen closes:
+  /// a second tap on Save must not make a second event.
+  bool _writing = false;
 
   bool get _remindable =>
       widget.reminders != null && Reminders.supported;
@@ -178,7 +183,15 @@ class _EventEditScreenState extends State<EventEditScreen> {
               tooltip: 'Delete',
               onPressed: _delete,
             ),
-          const SizedBox(width: Insets.sm),
+          const SizedBox(width: Insets.xs),
+          // Up here, not under the form: changing one field of an event
+          // shouldn't mean scrolling past all the others to save it.
+          FilledButton(
+            onPressed: _save,
+            style: FilledButton.styleFrom(minimumSize: const Size(0, 40)),
+            child: const Text('Save'),
+          ),
+          const SizedBox(width: Insets.md),
         ],
       ),
       body: SafeArea(
@@ -210,6 +223,11 @@ class _EventEditScreenState extends State<EventEditScreen> {
                   value: _allDay,
                   onChanged: (value) => setState(() {
                     _allDay = value;
+                    // An all-day event is stored without times of its own:
+                    // see [_save].
+                    if (!value && !_end.isAfter(_start)) {
+                      _end = _start.add(const Duration(hours: 1));
+                    }
                     // The two kinds of event offer different reminders;
                     // keep the nearest.
                     final r = _reminder;
@@ -238,14 +256,7 @@ class _EventEditScreenState extends State<EventEditScreen> {
                   onPickDate: () => _pickDate(isStart: false),
                   onPickTime: () => _pickTime(isStart: false),
                 ),
-                if (_timeError != null)
-                  Padding(
-                    padding: const EdgeInsets.only(top: Insets.sm),
-                    child: Text(
-                      _timeError!,
-                      style: TextStyle(fontSize: 13, color: c.vermilion),
-                    ),
-                  ),
+                if (_timeError != null) problemText(c, _timeError!),
                 if (!widget.onlyThisDate) ...[
                   const SizedBox(height: Insets.lg),
                   _label(c, 'Repeat'),
@@ -287,8 +298,6 @@ class _EventEditScreenState extends State<EventEditScreen> {
                   maxLines: 8,
                   decoration: const InputDecoration(hintText: 'Anything else'),
                 ),
-                const SizedBox(height: Insets.xl),
-                FilledButton(onPressed: _save, child: const Text('Save')),
                 // Room to scroll the lowest fields above a keyboard, which
                 // covers the page rather than shrinking it.
                 SizedBox(height: MediaQuery.sizeOf(context).height * 0.4),
@@ -315,6 +324,7 @@ class _EventEditScreenState extends State<EventEditScreen> {
   }
 
   Future<void> _pickReminder() async {
+    closeKeyboard();
     final choices = _allDay ? Reminders.allDayChoices : Reminders.timedChoices;
     final picked = await chooseOne<int?>(
       context,
@@ -334,14 +344,14 @@ class _EventEditScreenState extends State<EventEditScreen> {
         style: TextStyle(
           fontSize: 12,
           fontWeight: FontWeight.w600,
-          letterSpacing: 0.6,
-          color: c.ink3,
+          color: c.ink2,
         ),
       ),
     );
   }
 
   Future<void> _pickDate({required bool isStart}) async {
+    closeKeyboard();
     final base = isStart ? _start : _end;
     final picked = await showDatePicker(
       context: context,
@@ -358,6 +368,7 @@ class _EventEditScreenState extends State<EventEditScreen> {
   }
 
   Future<void> _pickTime({required bool isStart}) async {
+    closeKeyboard();
     final base = isStart ? _start : _end;
     final picked = await showWheelTimePicker(
       context: context,
@@ -399,8 +410,9 @@ class _EventEditScreenState extends State<EventEditScreen> {
   }
 
   Future<void> _save() async {
+    if (_writing) return;
     if (!_formKey.currentState!.validate()) {
-      // The empty title is at the top, and Save may be far below it.
+      // The empty title is at the top, and may be scrolled out of sight.
       _titleFocus.requestFocus();
       if (_scroll.hasClients) {
         _scroll.animateTo(0,
@@ -409,7 +421,13 @@ class _EventEditScreenState extends State<EventEditScreen> {
       }
       return;
     }
-    if (!_allDay && !_end.isAfter(_start)) {
+    // All day: the end may be the same day, never an earlier one. (1.1
+    // let an all-day event end before it began, and such an event could
+    // then be neither seen nor deleted.)
+    final bool endTooEarly = _allDay
+        ? dayOnly(_end).isBefore(dayOnly(_start))
+        : !_end.isAfter(_start);
+    if (endTooEarly) {
       setState(() => _timeError = 'The end has to come after the start.');
       _reveal(_endsKey);
       return;
@@ -422,6 +440,28 @@ class _EventEditScreenState extends State<EventEditScreen> {
       return;
     }
 
+    _writing = true;
+    try {
+      await _write(repeat?.format());
+    } catch (e) {
+      _writing = false;
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('Could not save: $e')));
+      return;
+    }
+    if (!mounted) return;
+    Navigator.of(context).pop();
+  }
+
+  Future<void> _write(String? rrule) async {
+    // An all-day event has no times, and noon stands in for them. From the
+    // middle of the day, neither a clock change nor a device in another
+    // time zone carries it over into the day before or after.
+    DateTime stored(DateTime time) =>
+        _allDay ? DateTime(time.year, time.month, time.day, 12) : time;
+    final startAt = stored(_start);
+    final endAt = stored(_end);
     final existing = widget.existing;
     final title = _titleController.text.trim();
     final description = _emptyToNull(_descriptionController.text);
@@ -436,8 +476,8 @@ class _EventEditScreenState extends State<EventEditScreen> {
         title: title,
         description: description,
         location: location,
-        startAt: _start,
-        endAt: _end,
+        startAt: startAt,
+        endAt: endAt,
         allDay: _allDay,
       );
     } else if (existing == null) {
@@ -445,10 +485,10 @@ class _EventEditScreenState extends State<EventEditScreen> {
         title: title,
         description: description,
         location: location,
-        startAt: _start,
-        endAt: _end,
+        startAt: startAt,
+        endAt: endAt,
         allDay: _allDay,
-        rrule: repeat?.format(),
+        rrule: rrule,
       );
     } else {
       await widget.repo.updateEvent(
@@ -456,29 +496,27 @@ class _EventEditScreenState extends State<EventEditScreen> {
         title: title,
         description: description,
         location: location,
-        startAt: _start,
-        endAt: _end,
+        startAt: startAt,
+        endAt: endAt,
         allDay: _allDay,
-        rrule: repeat?.format(),
+        rrule: rrule,
       );
       id = existing.id;
     }
     if (_remindable) await widget.reminders!.set(id, _reminder);
-
-    if (!mounted) return;
-    Navigator.of(context).pop(true);
   }
 
   Future<void> _delete() async {
+    closeKeyboard();
     final existing = widget.existing;
-    if (existing == null) return;
+    if (existing == null || _writing) return;
     final int? day = existing.occurrenceDay;
     final bool oneDate = widget.onlyThisDate && day != null;
     final String question;
     if (oneDate) {
       question = 'Delete "${existing.title}" on '
-          '${dayHeading(existing.startAt.toLocal())}? The rest of the '
-          'schedule stays.';
+          '${dayHeading(existing.startAt.toLocal())}? Its other dates '
+          'stay.';
     } else {
       question = 'Delete "${existing.title}"'
           '${existing.rrule != null ? ' and all its dates' : ''}? It also '
@@ -502,13 +540,14 @@ class _EventEditScreenState extends State<EventEditScreen> {
       ),
     );
     if (confirmed != true || !mounted) return;
+    _writing = true;
     if (widget.onlyThisDate && day != null) {
       await widget.repo.skipDate(existing.id, day);
     } else {
       await widget.repo.softDelete(existing.id);
     }
     if (!mounted) return;
-    Navigator.of(context).pop(true);
+    Navigator.of(context).pop();
   }
 
   String? _emptyToNull(String value) =>
@@ -524,16 +563,26 @@ class _AllDayRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    return Row(
-      children: [
-        Expanded(
-          child: Text(
-            'All day',
-            style: TextStyle(fontSize: 15, color: c.ink),
+    // A tap anywhere on the row flips it, as in Settings.
+    return MergeSemantics(
+      child: TapFade(
+        onTap: () => onChanged(!value),
+        focusable: false,
+        child: Container(
+          color: Colors.transparent,
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'All day',
+                  style: TextStyle(fontSize: 15, color: c.ink),
+                ),
+              ),
+              Switch(value: value, onChanged: onChanged),
+            ],
           ),
         ),
-        Switch(value: value, onChanged: onChanged),
-      ],
+      ),
     );
   }
 }
@@ -556,42 +605,19 @@ class _DateTimeRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
-
-    Widget chip(String text, VoidCallback onTap, {bool wide = false}) {
-      return TapFade(
-        onTap: onTap,
-        child: Container(
-          height: 48,
-          padding: const EdgeInsets.symmetric(horizontal: Insets.md),
-          alignment: Alignment.centerLeft,
-          decoration: BoxDecoration(
-            color: c.surfaceAlt,
-            borderRadius: BorderRadius.circular(Radii.cell),
-            border: Border.all(color: c.line),
-          ),
-          child: Text(
-            text,
-            style: TextStyle(
-              fontSize: 15,
-              color: c.ink,
-              fontFeatures: tabularFigures,
-            ),
-          ),
-        ),
-      );
-    }
-
     return Row(
       children: [
-        Expanded(flex: 3, child: chip(_dateText(date), onPickDate)),
+        Expanded(
+          flex: 3,
+          child: _FieldBox(text: longDate(date), onTap: onPickDate),
+        ),
         if (!allDay) ...[
           const SizedBox(width: Insets.sm),
           Expanded(
             flex: 2,
-            child: chip(
-              formatTimeOfDay(context, date, use24Hour),
-              onPickTime,
+            child: _FieldBox(
+              text: formatTimeOfDay(context, date, use24Hour),
+              onTap: onPickTime,
             ),
           ),
         ],
@@ -631,6 +657,7 @@ class _RepeatEditor extends StatelessWidget {
   }
 
   Future<void> _pickUnit(BuildContext context) async {
+    closeKeyboard();
     final current = rule;
     final chosen = await chooseOne<RepeatUnit?>(
       context,
@@ -653,6 +680,7 @@ class _RepeatEditor extends StatelessWidget {
   }
 
   Future<void> _pickUntil(BuildContext context, Recurrence r) async {
+    closeKeyboard();
     final firstDay = DateTime(start.year, start.month, start.day);
     final until = r.until;
     final picked = await showDatePicker(
@@ -682,7 +710,7 @@ class _RepeatEditor extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = context.c;
     final r = rule;
-    final small = TextStyle(fontSize: 13, color: c.ink3, height: 1.4);
+    final small = TextStyle(fontSize: 13, color: c.ink2, height: 1.4);
     final body = TextStyle(fontSize: 15, color: c.ink);
 
     if (r == null) {
@@ -699,9 +727,10 @@ class _RepeatEditor extends StatelessWidget {
         Row(
           children: [
             Text('Every', style: body),
+            // A smaller number is a shorter gap: more often.
             IconButton(
               icon: const Icon(Icons.remove),
-              tooltip: 'Less often',
+              tooltip: 'More often',
               onPressed: r.interval > 1
                   ? () => onChanged(r.copyWith(interval: r.interval - 1))
                   : null,
@@ -716,7 +745,7 @@ class _RepeatEditor extends StatelessWidget {
             ),
             IconButton(
               icon: const Icon(Icons.add),
-              tooltip: 'More apart',
+              tooltip: 'Less often',
               onPressed: r.interval < 99
                   ? () => onChanged(r.copyWith(interval: r.interval + 1))
                   : null,
@@ -746,7 +775,7 @@ class _RepeatEditor extends StatelessWidget {
             const SizedBox(width: Insets.sm),
             Expanded(
               child: _FieldBox(
-                text: until == null ? 'A date' : _dateText(fromYmd(until)),
+                text: until == null ? 'A date' : longDate(fromYmd(until)),
                 selected: until != null,
                 onTap: () => _pickUntil(context, r),
               ),
@@ -758,23 +787,48 @@ class _RepeatEditor extends StatelessWidget {
             padding: const EdgeInsets.only(top: Insets.sm),
             child: Text(note, style: small),
           ),
-        if (error != null)
-          Padding(
-            padding: const EdgeInsets.only(top: Insets.sm),
-            child: Text(
-              error!,
-              style: TextStyle(fontSize: 13, color: c.vermilion),
-            ),
-          ),
+        if (error != null) problemText(c, error!),
       ],
     );
   }
 }
 
-/// "2026-11-08": dates in the editor's fields.
-String _dateText(DateTime date) =>
-    '${date.year}-${date.month.toString().padLeft(2, '0')}'
-    '-${date.day.toString().padLeft(2, '0')}';
+/// Puts the keyboard away before a picker opens.
+///
+/// Opened with a text field still focused (the title of a new event is
+/// focused from the start), a picker took the focus away, so the keyboard
+/// slid down while the picker slid in. Closing the picker then gave the
+/// focus back to the field, and the keyboard slid up again. All that
+/// moving at once is what made the pickers stutter. With nothing focused,
+/// nothing comes back.
+void closeKeyboard() => FocusManager.instance.primaryFocus?.unfocus();
+
+/// A problem that stops the save, said under the field it concerns: in
+/// the calm error red, heavier than the text around it, behind a bar.
+Widget problemText(KlhyetiColors c, String text) {
+  return Padding(
+    padding: const EdgeInsets.only(top: Insets.sm),
+    child: IntrinsicHeight(
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Container(width: 3, color: c.error),
+          const SizedBox(width: Insets.sm),
+          Expanded(
+            child: Text(
+              text,
+              style: TextStyle(
+                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                color: c.error,
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
 
 /// Seven toggles, in the order the week runs. At least one stays on.
 class _WeekdayPicker extends StatelessWidget {
@@ -808,13 +862,12 @@ class _WeekdayPicker extends StatelessWidget {
                   if (next.isNotEmpty) onChanged(next);
                 },
                 child: Container(
-                  height: 40,
+                  height: 44,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
                     color: selected.contains(day) ? c.ink : c.surfaceAlt,
-                    borderRadius: BorderRadius.circular(Radii.cell),
                     border: Border.all(
-                        color: selected.contains(day) ? c.ink : c.line),
+                        color: selected.contains(day) ? c.ink : c.ink3),
                   ),
                   child: Text(
                     weekdayNames[day - 1].substring(0, 2),
@@ -833,8 +886,8 @@ class _WeekdayPicker extends StatelessWidget {
   }
 }
 
-/// A tappable field in the editor's style: [surfaceAlt], a hairline, and
-/// with [selected], an ink outline.
+/// A tappable field in the editor's style: recessed, outlined like a text
+/// field, and with [selected], a heavier ink outline.
 class _FieldBox extends StatelessWidget {
   final String text;
   final VoidCallback onTap;
@@ -857,8 +910,9 @@ class _FieldBox extends StatelessWidget {
         alignment: Alignment.centerLeft,
         decoration: BoxDecoration(
           color: c.surfaceAlt,
-          borderRadius: BorderRadius.circular(Radii.cell),
-          border: Border.all(color: selected ? c.ink : c.line),
+          border: selected
+              ? Border.all(color: c.ink, width: 2)
+              : Border.all(color: c.ink3),
         ),
         child: Text(
           text,

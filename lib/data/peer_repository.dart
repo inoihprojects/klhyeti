@@ -35,11 +35,23 @@ class PairedDevice {
 /// the devices it has been paired with. None of it is ever synced.
 class PeerRepository {
   final Database _db;
+  Future<TlsIdentity>? _identity;
 
   PeerRepository(this._db);
 
-  /// This device's certificate and key, made on first use.
+  /// This device's certificate and key, made on first use. Read once and
+  /// kept: asked for twice at the same moment on the first run, it must
+  /// not be made twice, the second replacing one already in use.
   Future<TlsIdentity> identity() async {
+    try {
+      return await (_identity ??= _readOrMakeIdentity());
+    } catch (_) {
+      _identity = null; // try again next time
+      rethrow;
+    }
+  }
+
+  Future<TlsIdentity> _readOrMakeIdentity() async {
     final rows = await _db.query('tls_identity', limit: 1);
     if (rows.isNotEmpty) {
       return TlsIdentity(

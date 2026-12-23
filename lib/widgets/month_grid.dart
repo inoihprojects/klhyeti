@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 
 import '../models/dates.dart';
+import '../models/wording.dart';
 import '../theme/tokens.dart';
 import 'tap_fade.dart';
 
-export '../models/dates.dart' show dayOnly, daysBetween, isSameDay, weekStartOf;
+export '../models/dates.dart'
+    show DaySpan, dayOnly, daysBetween, isSameDay, weekStartOf;
 
 /// The 42 days (6 rows x 7 columns) drawn for [month], starting with the
 /// week that contains its 1st.
@@ -19,10 +21,16 @@ List<DateTime> monthGridDays(DateTime month, bool weekStartsMonday) {
   );
 }
 
-/// Weekday initials in display order, starting Sunday or Monday.
+/// Short weekday names in display order, starting Sunday or Monday.
 List<String> weekdayHeaders(bool weekStartsMonday) {
-  const labels = ['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN'];
+  const labels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
   return weekStartsMonday ? labels : [labels[6], ...labels.take(6)];
+}
+
+/// The weekday (DateTime.monday ... DateTime.sunday) shown in [column].
+int weekdayOfColumn(int column, bool weekStartsMonday) {
+  if (weekStartsMonday) return column + 1;
+  return column == 0 ? DateTime.sunday : column;
 }
 
 /// The month calendar: full-bleed cells, six rows always, so the grid is
@@ -32,6 +40,9 @@ class MonthGrid extends StatelessWidget {
   final DateTime selectedDay;
   final DateTime today;
   final Map<DateTime, int> eventCounts;
+
+  /// Days covered by an event lasting more than one day.
+  final Map<DateTime, DaySpan> spans;
   final bool weekStartsMonday;
   final bool colourWeekends;
   final HolidayNames holidays;
@@ -43,6 +54,7 @@ class MonthGrid extends StatelessWidget {
     required this.selectedDay,
     required this.today,
     required this.eventCounts,
+    this.spans = const {},
     required this.weekStartsMonday,
     required this.colourWeekends,
     this.holidays = noHolidays,
@@ -60,40 +72,60 @@ class MonthGrid extends StatelessWidget {
           colourWeekends: colourWeekends,
         ),
         Expanded(
-          child: Column(
-            children: [
-              for (int row = 0; row < 6; row++)
-                Expanded(
-                  child: Row(
-                    children: [
-                      for (int col = 0; col < 7; col++)
-                        Expanded(
-                          child: DayCell(
-                            day: days[row * 7 + col],
-                            inMonth: days[row * 7 + col].month == month.month,
-                            selected: isSameDay(days[row * 7 + col],
-                                selectedDay),
-                            isToday: isSameDay(days[row * 7 + col], today),
-                            eventCount:
-                                eventCounts[dayOnly(days[row * 7 + col])] ?? 0,
-                            colourWeekends: colourWeekends,
-                            holidays: holidays(days[row * 7 + col]),
-                            onTap: () => onSelect(days[row * 7 + col]),
-                          ),
-                        ),
-                    ],
-                  ),
-                ),
-            ],
+          // Measured once for all 42 days: six equal rows.
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final bool roomForName =
+                  constraints.maxHeight / 6 >= DayCell.nameMinHeight;
+              return Column(
+                children: [
+                  for (int row = 0; row < 6; row++)
+                    Expanded(
+                      child: Row(
+                        children: [
+                          for (int col = 0; col < 7; col++)
+                            Expanded(
+                              child: _cell(
+                                days[row * 7 + col],
+                                lastInRow: col == 6,
+                                roomForName: roomForName,
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                ],
+              );
+            },
           ),
         ),
       ],
     );
   }
+
+  Widget _cell(
+    DateTime day, {
+    required bool lastInRow,
+    required bool roomForName,
+  }) {
+    return DayCell(
+      day: day,
+      inMonth: day.month == month.month,
+      selected: isSameDay(day, selectedDay),
+      isToday: isSameDay(day, today),
+      eventCount: eventCounts[dayOnly(day)] ?? 0,
+      span: spans[dayOnly(day)],
+      lastInRow: lastInRow,
+      colourWeekends: colourWeekends,
+      holidays: holidays(day),
+      roomForName: roomForName,
+      onTap: () => onSelect(day),
+    );
+  }
 }
 
-/// The SUN…SAT row above the grid, plus the hairline under it. Its height
-/// is [WeekdayHeader.height], which layouts subtract when sizing rows.
+/// The Sun…Sat row above the grid, plus the rule under it. Its height is
+/// [WeekdayHeader.height], which layouts subtract when sizing rows.
 class WeekdayHeader extends StatelessWidget {
   final bool weekStartsMonday;
   final bool colourWeekends;
@@ -110,6 +142,7 @@ class WeekdayHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
+    final labels = weekdayHeaders(weekStartsMonday);
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -117,20 +150,20 @@ class WeekdayHeader extends StatelessWidget {
           height: 28,
           child: Row(
             children: [
-              for (final label in weekdayHeaders(weekStartsMonday))
+              for (int col = 0; col < 7; col++)
                 Expanded(
                   child: Center(
                     child: Text(
-                      label,
+                      labels[col],
                       style: TextStyle(
-                        fontSize: 11,
+                        fontSize: 12,
                         fontWeight: FontWeight.w600,
-                        letterSpacing: 0.8,
-                        color: colourWeekends && label == 'SUN'
-                            ? c.vermilion
-                            : colourWeekends && label == 'SAT'
-                                ? c.indigo
-                                : c.ink3,
+                        color: switch (
+                            weekdayOfColumn(col, weekStartsMonday)) {
+                          DateTime.sunday when colourWeekends => c.vermilion,
+                          DateTime.saturday when colourWeekends => c.indigo,
+                          _ => c.ink2,
+                        },
                       ),
                     ),
                   ),
@@ -149,17 +182,39 @@ typedef HolidayNames = List<String> Function(DateTime day);
 
 List<String> noHolidays(DateTime day) => const [];
 
-/// One day in the month grid. [inMonth] false draws it faded, as a day
-/// belonging to a neighbouring month. A holiday's number is vermilion, and
-/// its name is shown under it when the cell is tall enough.
+/// One day in the month grid. [inMonth] false draws it in shadow, with a
+/// grey number, as a day belonging to a neighbouring month. A holiday's
+/// number is vermilion, and its name is shown under it when the cell is
+/// tall enough.
+///
+/// The selected day is framed in ink, the whole cell, as a chosen cell is
+/// in a spreadsheet. Today is a smaller frame around the number, like a
+/// watch's date window. Nothing is ever drawn inverted, so both frames,
+/// the weekend colours and the span line read the same on the selected
+/// day as on any other.
+///
+/// Square dots below the number say how many events touch the day: one,
+/// two or three, and three with a plus for four or more. A line along the
+/// bottom marks a stretch of days covered by an event lasting more than
+/// one day.
 class DayCell extends StatelessWidget {
   final DateTime day;
   final bool inMonth;
   final bool selected;
   final bool isToday;
   final int eventCount;
+  final DaySpan? span;
+
+  /// The last cell of a row draws no rule on its right: the edge of the
+  /// screen or panel is the edge.
+  final bool lastInRow;
   final bool colourWeekends;
   final List<String> holidays;
+
+  /// Whether the cell is tall enough ([nameMinHeight]) to show a holiday's
+  /// name. The grid knows its row height, so it says; a cell measuring
+  /// itself cost a layout pass per day, every time weeks scrolled in.
+  final bool roomForName;
   final VoidCallback onTap;
 
   const DayCell({
@@ -169,17 +224,29 @@ class DayCell extends StatelessWidget {
     required this.selected,
     required this.isToday,
     required this.eventCount,
+    this.span,
+    this.lastInRow = false,
     required this.colourWeekends,
     this.holidays = const [],
+    this.roomForName = false,
     required this.onTap,
   });
 
   /// Below this height there's no room for a holiday's name under the
-  /// number and dots; the vermilion number alone marks it.
-  static const double _nameMinHeight = 64;
+  /// number and dots, clear of the span line; the vermilion number alone
+  /// marks it.
+  static const double nameMinHeight = 68;
+
+  /// How far a span line stops short of the cell's edge where the stretch
+  /// begins or ends, so two stretches back to back read as two.
+  static const double _spanInset = 6;
+
+  /// The span line's distance from the bottom of the cell: clear of the
+  /// selection frame, so on the selected day it still runs straight
+  /// through.
+  static const double _spanBottom = 6;
 
   Color _numberColour(KlhyetiColors c) {
-    if (selected) return c.bg;
     if (!inMonth) return c.ink3;
     if (holidays.isNotEmpty) return c.vermilion;
     if (colourWeekends && day.weekday == DateTime.sunday) return c.vermilion;
@@ -190,72 +257,101 @@ class DayCell extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = context.c;
-    final colour = _numberColour(c);
+    final DaySpan? span = this.span;
+    final String events = switch (eventCount) {
+      0 => '',
+      1 => ', 1 event',
+      _ => ', $eventCount events',
+    };
 
     return TapFade(
       onTap: onTap,
       selected: selected,
+      // The arrow keys move the selection; 42 cells in the Tab order
+      // would only be in the way.
+      focusable: false,
       semanticLabel: '${weekdayNames[day.weekday - 1]} ${day.day} '
           '${monthNames[day.month - 1]}'
-          '${eventCount == 0 ? '' : ', $eventCount events'}'
+          '$events'
           '${isToday ? ', today' : ''}'
           '${holidays.isEmpty ? '' : ', holiday: ${holidays.join(', ')}'}',
       // The whole cell is the tap target; only the marker inside is small.
-      child: LayoutBuilder(
-        builder: (context, constraints) => Container(
-          color: Colors.transparent,
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          // Other months' days in shadow: where this month ends shows at
+          // a glance (30 November beside 1 December, say).
+          color: inMonth ? null : c.outside,
+          border: Border(
+            right: lastInRow ? BorderSide.none : BorderSide(color: c.line),
+            bottom: BorderSide(color: c.line),
+          ),
+        ),
+        child: DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: selected
+              ? BoxDecoration(border: Border.all(color: c.ink, width: 3))
+              : const BoxDecoration(),
+          child: Stack(
             children: [
-              Container(
-                width: 36,
-                height: 36,
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: selected
-                      ? c.ink
-                      : (isToday ? c.surfaceAlt : Colors.transparent),
-                  borderRadius: BorderRadius.circular(Radii.cell),
-                ),
-                child: Text(
-                  '${day.day}',
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: (isToday || selected)
-                        ? FontWeight.w700
-                        : FontWeight.w500,
-                    color: colour,
-                    fontFeatures: tabularFigures,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 3),
-              SizedBox(
-                height: 6,
-                child: eventCount == 0 ? null : _dots(c),
-              ),
-              if (isToday && selected)
-                Container(
-                  width: 18,
-                  height: 2,
-                  margin: const EdgeInsets.only(top: 2),
-                  color: c.vermilion,
-                ),
-              if (holidays.isNotEmpty &&
-                  constraints.maxHeight >= _nameMinHeight)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(2, 2, 2, 0),
-                  child: Text(
-                    holidays.first,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      fontSize: 9,
-                      height: 1.2,
-                      color: inMonth ? c.vermilion : c.ink3,
+              Positioned.fill(
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Container(
+                      height: 26,
+                      constraints: const BoxConstraints(minWidth: 30),
+                      alignment: Alignment.center,
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      decoration: isToday
+                          ? BoxDecoration(
+                              border: Border.all(color: c.ink, width: 2),
+                            )
+                          : null,
+                      child: Text(
+                        '${day.day}',
+                        maxLines: 1,
+                        softWrap: false,
+                        style: numeralStyle(
+                          size: 16,
+                          color: _numberColour(c),
+                          weight: (isToday || selected)
+                              ? FontWeight.w700
+                              : FontWeight.w500,
+                        ),
+                      ),
                     ),
-                  ),
+                    const SizedBox(height: 3),
+                    SizedBox(
+                      height: 6,
+                      child: eventCount == 0 ? null : _dots(c),
+                    ),
+                    if (holidays.isNotEmpty && roomForName)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(2, 2, 2, 0),
+                        child: Text(
+                          holidays.first,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          textAlign: TextAlign.center,
+                          style: TextStyle(
+                            fontSize: 9,
+                            height: 1.2,
+                            color: inMonth ? c.vermilion : c.ink3,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              if (span != null)
+                Positioned(
+                  left: span.fromBefore ? 0 : _spanInset,
+                  right: span.intoAfter ? 0 : _spanInset,
+                  bottom: _spanBottom,
+                  height: 3,
+                  // The dots' grey: it marks events, like them, and full
+                  // ink was louder than anything else in the grid.
+                  child: ColoredBox(color: c.ink2),
                 ),
             ],
           ),
@@ -264,28 +360,47 @@ class DayCell extends StatelessWidget {
     );
   }
 
+  /// One square per event up to three, then a plus for more: the exact
+  /// number is one tap away, in the day's list. The plus is drawn, not
+  /// typed, so it sits centred on the dots instead of on a text baseline.
   Widget _dots(KlhyetiColors c) {
-    final Color colour = selected ? c.bg : c.ink2;
+    final int shown = eventCount > 3 ? 3 : eventCount;
     return Row(
       mainAxisAlignment: MainAxisAlignment.center,
       children: [
-        for (int i = 0; i < (eventCount > 3 ? 3 : eventCount); i++)
+        for (int i = 0; i < shown; i++)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 1.5),
-            child: Container(
+            child: SizedBox(
               width: 4,
               height: 4,
-              decoration: BoxDecoration(shape: BoxShape.circle, color: colour),
+              child: ColoredBox(color: c.ink2),
             ),
           ),
         if (eventCount > 3)
-          Text(
-            '+',
-            style: TextStyle(
-              fontSize: 9,
-              height: 1,
-              fontWeight: FontWeight.w700,
-              color: colour,
+          Padding(
+            padding: const EdgeInsets.only(left: 1.5),
+            child: SizedBox(
+              width: 6,
+              height: 6,
+              child: Stack(
+                children: [
+                  Center(
+                    child: SizedBox(
+                      width: 6,
+                      height: 2,
+                      child: ColoredBox(color: c.ink2),
+                    ),
+                  ),
+                  Center(
+                    child: SizedBox(
+                      width: 2,
+                      height: 6,
+                      child: ColoredBox(color: c.ink2),
+                    ),
+                  ),
+                ],
+              ),
             ),
           ),
       ],
@@ -295,11 +410,15 @@ class DayCell extends StatelessWidget {
 
 /// The small month used twelve times over in the year view.
 ///
-/// Sized to be read at a glance: a 15 pt month name and 11 pt days. The
-/// current month is a filled card with its name in vermilion, and today a
-/// solid ink square, so both stand out from across the room.
+/// Sized to be read at a glance: a 15 pt month name and 10 pt days. The
+/// month the calendar was showing ([framed]) is a raised plate with an
+/// ink frame, and the other months of its year are [quiet]: their name
+/// and plain days in the secondary grey (still 4.5:1 or more), weekend
+/// and holiday colours kept. Today is a solid ink square.
 class MiniMonth extends StatelessWidget {
   final DateTime month;
+  final bool framed;
+  final bool quiet;
   final DateTime today;
   final Map<DateTime, int> eventCounts;
   final bool weekStartsMonday;
@@ -310,6 +429,8 @@ class MiniMonth extends StatelessWidget {
   const MiniMonth({
     super.key,
     required this.month,
+    this.framed = false,
+    this.quiet = false,
     required this.today,
     required this.eventCounts,
     required this.weekStartsMonday,
@@ -331,18 +452,27 @@ class MiniMonth extends StatelessWidget {
     return TapFade(
       onTap: onTap,
       semanticLabel: '${monthNames[month.month - 1]} ${month.year}'
-          '${isCurrentMonth ? ', this month' : ''}',
+          '${isCurrentMonth ? ', this month' : ''}'
+          '${framed ? ', shown in the calendar' : ''}',
       child: Container(
-        padding: const EdgeInsets.fromLTRB(6, 6, 6, 4),
+        // With the 2 dp frame, 6 above and 4 below as before 1.2, so
+        // [height] still holds the contents exactly. Narrow at the sides,
+        // to give each day's number as much room as there is.
+        padding: const EdgeInsets.fromLTRB(2, 4, 2, 2),
+        // The frame is drawn for every month, transparent but for one, so
+        // that month's contents sit exactly where the others' do.
         decoration: BoxDecoration(
-          color: isCurrentMonth ? c.surfaceAlt : Colors.transparent,
-          borderRadius: BorderRadius.circular(Radii.cell),
+          color: framed ? c.surface : null,
+          border: Border.all(
+            color: framed ? c.ink : Colors.transparent,
+            width: 2,
+          ),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Padding(
-              padding: const EdgeInsets.only(left: 2),
+              padding: const EdgeInsets.only(left: 4),
               child: Text(
                 monthNames[month.month - 1],
                 maxLines: 1,
@@ -351,7 +481,7 @@ class MiniMonth extends StatelessWidget {
                   fontSize: 15,
                   height: 1.2,
                   fontWeight: FontWeight.w700,
-                  color: isCurrentMonth ? c.vermilion : c.ink,
+                  color: quiet ? c.ink2 : c.ink,
                 ),
               ),
             ),
@@ -366,7 +496,7 @@ class MiniMonth extends StatelessWidget {
                         style: TextStyle(
                           fontSize: 10,
                           height: 1.2,
-                          color: c.ink3,
+                          color: c.ink2,
                         ),
                       ),
                     ),
@@ -388,6 +518,7 @@ class MiniMonth extends StatelessWidget {
                                 0,
                         isHoliday: holidays(days[row * 7 + col]).isNotEmpty,
                         colourWeekends: colourWeekends,
+                        quiet: quiet,
                       ),
                     ),
                 ],
@@ -406,6 +537,7 @@ class _MiniDay extends StatelessWidget {
   final bool hasEvents;
   final bool isHoliday;
   final bool colourWeekends;
+  final bool quiet;
 
   const _MiniDay({
     required this.day,
@@ -414,6 +546,7 @@ class _MiniDay extends StatelessWidget {
     required this.hasEvents,
     required this.isHoliday,
     required this.colourWeekends,
+    required this.quiet,
   });
 
   @override
@@ -423,7 +556,7 @@ class _MiniDay extends StatelessWidget {
     // only blur where one month ends.
     if (!inMonth) return const SizedBox(height: 18);
 
-    Color colour = c.ink;
+    Color colour = quiet ? c.ink2 : c.ink;
     if (isToday) {
       colour = c.bg;
     } else if (isHoliday) {
@@ -442,35 +575,30 @@ class _MiniDay extends StatelessWidget {
             width: 18,
             height: 15,
             alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: isToday ? c.ink : Colors.transparent,
-              borderRadius: BorderRadius.circular(4),
-            ),
+            color: isToday ? c.ink : Colors.transparent,
             child: Text(
               '${day.day}',
               maxLines: 1,
               softWrap: false,
               overflow: TextOverflow.visible,
-              style: TextStyle(
-                fontSize: 11,
-                height: 1.2,
-                fontWeight: isToday ? FontWeight.w700 : FontWeight.w500,
+              // 10, not 11: in three columns on a phone a day is about
+              // 15 dp wide, and two digits at 11 left barely a hair
+              // between one number and the next.
+              style: numeralStyle(
+                size: 10,
                 color: colour,
-                fontFeatures: tabularFigures,
-              ),
+                weight: isToday ? FontWeight.w700 : FontWeight.w500,
+              ).copyWith(height: 1.2),
             ),
           ),
           SizedBox(
             height: 3,
             child: hasEvents
                 ? Center(
-                    child: Container(
+                    child: SizedBox(
                       width: 3,
                       height: 3,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        color: c.ink2,
-                      ),
+                      child: ColoredBox(color: c.ink2),
                     ),
                   )
                 : null,

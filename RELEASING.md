@@ -33,9 +33,10 @@ which records this computer's timezone; `git tag` with nothing else makes
 a plain one that records nothing.
 
 The build then runs as usual and, because of the tag, also creates a
-**Release** on the repo's Releases page with the APKs, the Windows zip, the
-Linux tarball and a `SHA256SUMS.txt` attached. It refuses to publish if the
-tag doesn't match `pubspec.yaml`, or if the signing key isn't set up.
+**Release** on the repo's Releases page with the Android APK (64-bit ARM,
+which nearly every phone is), the Windows zip, the Linux tarball and a
+`SHA256SUMS.txt` attached. It refuses to publish if the tag doesn't match
+`pubspec.yaml`, or if the signing key isn't set up.
 
 ## The Android signing key (one-time setup)
 

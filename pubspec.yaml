@@ -3,7 +3,7 @@ description: >
   Klhyeti — open-source, lightweight calendar and schedule app for Android,
   Windows and Linux, with local device-to-device sync.
 publish_to: "none"
-version: 1.1.0+8
+version: 1.2.0+9
 
 environment:
   sdk: ">=3.10.0 <4.0.0"
@@ -78,3 +78,14 @@ flutter:
   # Public-holiday tables, generated offline by tool/make_holidays.py.
   assets:
     - assets/holidays/
+
+  # For numbers and the month heading only: Archivo (SIL Open Font
+  # License 1.1, assets/fonts/OFL.txt), cut down to Basic Latin, about
+  # 17 KB per weight. Everything else uses the system font.
+  fonts:
+    - family: Archivo
+      fonts:
+        - asset: assets/fonts/Archivo-Medium.ttf
+          weight: 500
+        - asset: assets/fonts/Archivo-Bold.ttf
+          weight: 700

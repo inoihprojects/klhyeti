@@ -3,19 +3,22 @@ import 'package:flutter/material.dart';
 import '../data/event_repository.dart';
 import '../data/settings_repository.dart';
 import '../models/calendar_event.dart';
+import '../models/dates.dart' show daysTouched;
+import '../models/wording.dart';
 import '../sync/sync_reconciler.dart';
 import '../theme/tokens.dart';
-import '../widgets/event_list.dart'
-    show describeRepeat, formatTimeOfDay, longDate;
+import '../widgets/event_list.dart' show formatTimeOfDay;
 import '../widgets/tap_fade.dart';
 
 /// Shown when a sync finds events that two devices changed independently.
-/// Nothing is merged or guessed (ARCHITECTURE.md): the two
-/// devices' versions sit side by side and the user picks.
+/// Nothing is merged or guessed (ARCHITECTURE.md): the two devices'
+/// versions sit side by side, and the user picks one of each pair.
 ///
-/// The main choice is a whole device: "Keep newest" takes every conflict
-/// from whichever device was edited most recently. "Choose manually"
-/// starts from the same choice and lets single events be flipped.
+/// Each pair starts on its newest version, which says "Newest" inside its
+/// box, so it is plain why that one is chosen. A tap on the other version
+/// chooses it instead; a tap on a device's name chooses all of that
+/// device's versions. Settle writes the choices, the same word as on the
+/// calendar's conflict bar.
 ///
 /// Pops with `true` once the choices are written. Leaving any other way
 /// changes nothing, and the same conflicts come back on the next sync.
@@ -31,6 +34,25 @@ class ConflictResolutionScreen extends StatefulWidget {
     required this.result,
   });
 
+  /// Opens the screen; true once the user has settled the conflicts.
+  static Future<bool> show(
+    BuildContext context, {
+    required EventRepository repo,
+    required SettingsRepository settings,
+    required ReconcileResult result,
+  }) async {
+    final settled = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (_) => ConflictResolutionScreen(
+          repo: repo,
+          settings: settings,
+          result: result,
+        ),
+      ),
+    );
+    return settled == true;
+  }
+
   @override
   State<ConflictResolutionScreen> createState() =>
       _ConflictResolutionScreenState();
@@ -38,13 +60,13 @@ class ConflictResolutionScreen extends StatefulWidget {
 
 class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
   late final List<SyncConflict> _conflicts = widget.result.conflicts;
-  late final bool _localIsNewest = localIsNewest(_conflicts);
 
-  /// One entry per conflict: true keeps this device's version.
-  late final List<bool> _keepLocal =
-      List<bool>.filled(_conflicts.length, _localIsNewest);
+  /// One entry per conflict: true keeps this device's version. Each pair
+  /// starts on its newest.
+  late final List<bool> _keepLocal = [
+    for (final conflict in _conflicts) conflict.localIsNewest,
+  ];
 
-  bool _manual = false;
   bool _busy = false;
 
   String get _localName => widget.settings.deviceName;
@@ -59,17 +81,6 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
     return name;
   }
 
-  String _caption({required bool local}) {
-    final parts = <String>[
-      if (local) 'this device',
-      if (local == _localIsNewest) 'newest',
-      if (_manual) 'tap to keep all',
-    ];
-    if (parts.isEmpty) return '';
-    final text = parts.join(' · ');
-    return text[0].toUpperCase() + text.substring(1);
-  }
-
   void _choose(int index, bool keepLocal) {
     setState(() => _keepLocal[index] = keepLocal);
   }
@@ -78,16 +89,7 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
     setState(() => _keepLocal.fillRange(0, _keepLocal.length, keepLocal));
   }
 
-  void _toggleManual() {
-    setState(() {
-      _manual = !_manual;
-      if (!_manual) {
-        _keepLocal.fillRange(0, _keepLocal.length, _localIsNewest);
-      }
-    });
-  }
-
-  Future<void> _apply() async {
+  Future<void> _settle() async {
     setState(() => _busy = true);
     try {
       for (var i = 0; i < _conflicts.length; i++) {
@@ -103,15 +105,13 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
       if (!mounted) return;
       setState(() => _busy = false);
       ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('Could not finish: $e')));
+          .showSnackBar(SnackBar(content: Text('Could not settle: $e')));
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final c = context.c;
     final count = _conflicts.length;
-    final newestName = _localIsNewest ? _localName : _peerName;
 
     return Scaffold(
       appBar: AppBar(
@@ -123,34 +123,22 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
           children: [
             Padding(
               padding: const EdgeInsets.fromLTRB(
-                  Insets.md, Insets.sm, Insets.md, Insets.md),
-              child: Text(
-                _manual
-                    ? 'Tap the version of each event you want to keep, or a '
-                        'device name to keep everything from it.'
-                    : 'Both devices changed these events separately. '
-                        'Nothing changes until you choose.',
-                style: TextStyle(fontSize: 14, color: c.ink2, height: 1.45),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: Insets.md),
+                  Insets.md, Insets.md, Insets.md, 0),
               child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Expanded(
                     child: _ColumnHeader(
                       name: _localName,
-                      caption: _caption(local: true),
-                      onTap: _manual && !_busy ? () => _chooseAll(true) : null,
+                      caption: 'This device',
+                      onTap: _busy ? null : () => _chooseAll(true),
                     ),
                   ),
                   const SizedBox(width: Insets.sm),
                   Expanded(
                     child: _ColumnHeader(
                       name: _peerName,
-                      caption: _caption(local: false),
-                      onTap:
-                          _manual && !_busy ? () => _chooseAll(false) : null,
+                      onTap: _busy ? null : () => _chooseAll(false),
                     ),
                   ),
                 ],
@@ -169,23 +157,9 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
             const Divider(),
             Padding(
               padding: const EdgeInsets.all(Insets.md),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  FilledButton(
-                    onPressed: _busy ? null : _apply,
-                    child: Text(
-                      _manual ? 'Keep selected' : 'Keep newest: $newestName',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  const SizedBox(height: Insets.xs),
-                  TextButton(
-                    onPressed: _busy ? null : _toggleManual,
-                    child: Text(_manual ? 'Back to newest' : 'Choose manually'),
-                  ),
-                ],
+              child: FilledButton(
+                onPressed: _busy ? null : _settle,
+                child: const Text('Settle'),
               ),
             ),
           ],
@@ -197,7 +171,10 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
   Widget _row(int index) {
     final conflict = _conflicts[index];
     final keepLocal = _keepLocal[index];
-    final tappable = _manual && !_busy;
+    final bool localIsNewest = conflict.localIsNewest;
+    // A tie (the same minute on both clocks) names neither newest.
+    final bool tie =
+        conflict.local.updatedAt.isAtSameMomentAs(conflict.incoming.updatedAt);
     // IntrinsicHeight so the two versions of one event are equally tall
     // however differently their text wraps.
     return IntrinsicHeight(
@@ -208,8 +185,9 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
             child: _VersionCell(
               event: conflict.local,
               kept: keepLocal,
+              newest: !tie && localIsNewest,
               use24HourTime: widget.settings.use24HourTime,
-              onTap: tappable ? () => _choose(index, true) : null,
+              onTap: _busy ? null : () => _choose(index, true),
             ),
           ),
           const SizedBox(width: Insets.sm),
@@ -217,8 +195,9 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
             child: _VersionCell(
               event: conflict.incoming,
               kept: !keepLocal,
+              newest: !tie && !localIsNewest,
               use24HourTime: widget.settings.use24HourTime,
-              onTap: tappable ? () => _choose(index, false) : null,
+              onTap: _busy ? null : () => _choose(index, false),
             ),
           ),
         ],
@@ -227,22 +206,22 @@ class _ConflictResolutionScreenState extends State<ConflictResolutionScreen> {
   }
 }
 
+/// A device's name over its column of versions; a tap chooses all of
+/// them.
 class _ColumnHeader extends StatelessWidget {
   final String name;
-  final String caption;
+  final String? caption;
   final VoidCallback? onTap;
 
-  const _ColumnHeader({
-    required this.name,
-    required this.caption,
-    required this.onTap,
-  });
+  const _ColumnHeader({required this.name, this.caption, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
     final c = context.c;
+    final String? caption = this.caption;
     return TapFade(
       onTap: onTap,
+      semanticLabel: 'Keep every version from $name',
       child: Padding(
         padding: const EdgeInsets.symmetric(vertical: Insets.xs),
         child: Column(
@@ -258,12 +237,13 @@ class _ColumnHeader extends StatelessWidget {
                 color: c.ink,
               ),
             ),
-            Text(
-              caption,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 12, color: c.ink3),
-            ),
+            if (caption != null)
+              Text(
+                caption,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: c.ink2),
+              ),
           ],
         ),
       ),
@@ -271,17 +251,19 @@ class _ColumnHeader extends StatelessWidget {
   }
 }
 
-/// One device's version of a conflicting event. The kept one has an ink
-/// outline and a tick; the other is dimmed.
+/// One device's version of a conflicting event. The kept one is a plate
+/// with a heavy outline and a tick; the newest says so at its top.
 class _VersionCell extends StatelessWidget {
   final CalendarEvent event;
   final bool kept;
+  final bool newest;
   final bool? use24HourTime;
   final VoidCallback? onTap;
 
   const _VersionCell({
     required this.event,
     required this.kept,
+    required this.newest,
     required this.use24HourTime,
     required this.onTap,
   });
@@ -291,19 +273,27 @@ class _VersionCell extends StatelessWidget {
     return event.title.isEmpty ? 'Untitled' : event.title;
   }
 
+  /// Everything the two versions can differ in, so that two different ones
+  /// never look the same.
   List<String> _details(BuildContext context) {
     if (event.deleted) return const [];
     final start = event.startAt.toLocal();
     final end = event.endAt.toLocal();
+    final (DateTime first, DateTime last) =
+        daysTouched(event.startAt, event.endAt);
+    final bool multiDay = last.isAfter(first);
     final String when;
     if (event.allDay) {
-      when = longDate(start);
+      when = multiDay ? dateRange(first, last) : longDate(first);
     } else {
       final from = formatTimeOfDay(context, start, use24HourTime);
       final to = formatTimeOfDay(context, end, use24HourTime);
-      when = '${longDate(start)}, $from–$to';
+      when = multiDay
+          ? '${longDate(start)}, $from – ${longDate(end)}, $to'
+          : '${longDate(start)}, $from–$to';
     }
     final location = event.location;
+    final description = event.description;
     final rule = event.recurrence;
     final skipped = event.exdates.length;
     return [
@@ -311,6 +301,7 @@ class _VersionCell extends StatelessWidget {
       if (rule != null) describeRepeat(rule, start),
       if (skipped > 0) skipped == 1 ? '1 date skipped' : '$skipped dates skipped',
       if (location != null && location.isNotEmpty) location,
+      if (description != null && description.isNotEmpty) description,
     ];
   }
 
@@ -326,31 +317,50 @@ class _VersionCell extends StatelessWidget {
       selected: kept,
       child: Container(
         padding: const EdgeInsets.all(12),
+        // The kept version is a plate with a heavy outline and a tick. The
+        // other stays fully readable: it is what you are judging.
         decoration: BoxDecoration(
           color: kept ? c.surface : Colors.transparent,
-          border: Border.all(color: kept ? c.ink : c.line),
-          borderRadius: BorderRadius.circular(Radii.cell),
+          border: kept
+              ? Border.all(color: c.ink, width: 2)
+              : Border.all(color: c.ink3),
         ),
-        child: Opacity(
-          opacity: kept ? 1 : 0.55,
+        child: Padding(
+          // Both outlines take the same room, so the text doesn't shift
+          // when the choice does.
+          padding: EdgeInsets.all(kept ? 0 : 1),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(
-                    child: Text(
-                      _title,
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w600,
-                        color: c.ink,
+              // Always this line, empty in the older version, so the two
+              // titles sit level.
+              SizedBox(
+                height: 20,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        newest ? 'Newest' : '',
+                        maxLines: 1,
+                        style: TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: c.ink,
+                        ),
                       ),
                     ),
-                  ),
-                  if (kept) Icon(Icons.check, size: 16, color: c.ink),
-                ],
+                    if (kept) Icon(Icons.check, size: 18, color: c.ink),
+                  ],
+                ),
+              ),
+              const SizedBox(height: Insets.xs),
+              Text(
+                _title,
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w600,
+                  color: c.ink,
+                ),
               ),
               for (final line in _details(context))
                 Text(
@@ -362,7 +372,7 @@ class _VersionCell extends StatelessWidget {
                 editedText,
                 style: TextStyle(
                   fontSize: 12,
-                  color: c.ink3,
+                  color: c.ink2,
                   fontFeatures: tabularFigures,
                 ),
               ),

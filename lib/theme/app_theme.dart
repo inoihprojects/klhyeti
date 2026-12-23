@@ -1,30 +1,46 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/material.dart';
 
 import 'tokens.dart';
 
 /// Builds the app theme from the tokens in [KlhyetiColors].
 ///
-/// Deliberately plain: no elevation tints, no ripples, no filled tonal
-/// surfaces. Structure comes from spacing and hairlines.
+/// Deliberately plain: no elevation tints, no ripples, no rounded corners.
+/// Structure comes from rules and outlines; a state (on, focused, chosen,
+/// wrong) is always an outline, a thicker line or a solid block, never a
+/// faint change of fill.
 ThemeData buildKlhyetiTheme(Brightness brightness) {
-  final KlhyetiColors c =
-      brightness == Brightness.dark ? KlhyetiColors.dark : KlhyetiColors.light;
+  final KlhyetiColors c = brightness == Brightness.dark
+      ? KlhyetiColors.dark
+      : KlhyetiColors.light;
 
   final ColorScheme scheme = ColorScheme(
     brightness: brightness,
     primary: c.ink,
     onPrimary: c.bg,
-    secondary: c.vermilion,
+    secondary: c.ink2,
     onSecondary: c.bg,
-    error: c.vermilion,
+    // A calm red of its own, not Sunday's: see KlhyetiColors.error.
+    error: c.error,
     onError: c.bg,
     surface: c.surface,
     onSurface: c.ink,
+    outline: c.ink3,
+    outlineVariant: c.line,
   );
 
+  // The platform's own typeface: Roboto on Android, Segoe UI on Windows,
+  // whatever Fontconfig picks on Linux. (Before 1.2 every platform asked
+  // for Roboto.)
   final TextTheme text = Typography.material2021(
-    platform: TargetPlatform.android,
+    platform: defaultTargetPlatform,
   ).black.apply(bodyColor: c.ink, displayColor: c.ink);
+
+  const OutlinedBorder square = RoundedRectangleBorder();
+  OutlineInputBorder box(Color colour, double width) => OutlineInputBorder(
+        borderRadius: BorderRadius.zero,
+        borderSide: BorderSide(color: colour, width: width),
+      );
 
   return ThemeData(
     useMaterial3: true,
@@ -55,33 +71,38 @@ ThemeData buildKlhyetiTheme(Brightness brightness) {
       centerTitle: false,
     ),
     iconTheme: IconThemeData(color: c.ink2, size: 22),
+    iconButtonTheme: IconButtonThemeData(
+      style: IconButton.styleFrom(shape: square),
+    ),
     snackBarTheme: SnackBarThemeData(
       backgroundColor: c.ink,
       contentTextStyle: TextStyle(color: c.bg, fontSize: 14),
       behavior: SnackBarBehavior.floating,
+      shape: square,
     ),
     dialogTheme: DialogThemeData(
       backgroundColor: c.surface,
       surfaceTintColor: Colors.transparent,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(Radii.sheet),
-      ),
+      shape: RoundedRectangleBorder(side: BorderSide(color: c.ink3)),
     ),
+    // Off: an outlined, recessed track with a grey thumb, both at 3:1 or
+    // more, so an off switch is plainly there. On: a solid ink track.
     switchTheme: SwitchThemeData(
       thumbColor: WidgetStateProperty.resolveWith(
-        (states) => states.contains(WidgetState.selected) ? c.bg : c.surface,
+        (states) => states.contains(WidgetState.selected) ? c.bg : c.ink3,
       ),
       trackColor: WidgetStateProperty.resolveWith(
         (states) =>
             states.contains(WidgetState.selected) ? c.ink : c.surfaceAlt,
       ),
-      // No outline once on: a line-coloured outline around the ink track
-      // drew a bracket-like edge on Windows.
+      // No outline once on: an outline around the ink track drew a
+      // bracket-like edge on Windows.
       trackOutlineColor: WidgetStateProperty.resolveWith(
         (states) => states.contains(WidgetState.selected)
             ? Colors.transparent
-            : c.line,
+            : c.ink3,
       ),
+      trackOutlineWidth: const WidgetStatePropertyAll<double>(2),
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
@@ -89,28 +110,27 @@ ThemeData buildKlhyetiTheme(Brightness brightness) {
         foregroundColor: c.bg,
         minimumSize: const Size(0, 48),
         textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(Radii.cell),
-        ),
+        shape: square,
       ),
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
         foregroundColor: c.ink,
-        side: BorderSide(color: c.line),
+        side: BorderSide(color: c.ink, width: 1.5),
         minimumSize: const Size(0, 48),
         textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(Radii.cell),
-        ),
+        shape: square,
       ),
     ),
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
         foregroundColor: c.ink,
         textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+        shape: square,
       ),
     ),
+    // Fields are recessed boxes with a visible outline; focus thickens it,
+    // and a problem turns it red.
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
       fillColor: c.surfaceAlt,
@@ -119,36 +139,26 @@ ThemeData buildKlhyetiTheme(Brightness brightness) {
         horizontal: Insets.md,
         vertical: 14,
       ),
-      border: UnderlineInputBorder(
-        borderSide: BorderSide(color: c.line),
-        borderRadius: const BorderRadius.vertical(
-          top: Radius.circular(Radii.cell),
-        ),
+      border: box(c.ink3, 1),
+      enabledBorder: box(c.ink3, 1),
+      focusedBorder: box(c.ink, 2),
+      errorBorder: box(c.error, 2),
+      focusedErrorBorder: box(c.error, 3),
+      hintStyle: TextStyle(color: c.ink2),
+      errorStyle: TextStyle(
+        color: c.error,
+        fontSize: 13,
+        fontWeight: FontWeight.w600,
       ),
-      enabledBorder: UnderlineInputBorder(
-        borderSide: BorderSide(color: c.line),
-        borderRadius: const BorderRadius.vertical(
-          top: Radius.circular(Radii.cell),
-        ),
-      ),
-      focusedBorder: UnderlineInputBorder(
-        borderSide: BorderSide(color: c.ink, width: 2),
-        borderRadius: const BorderRadius.vertical(
-          top: Radius.circular(Radii.cell),
-        ),
-      ),
-      hintStyle: TextStyle(color: c.ink3),
     ),
-    floatingActionButtonTheme: FloatingActionButtonThemeData(
-      backgroundColor: c.ink,
-      foregroundColor: c.bg,
-      elevation: 0,
-      focusElevation: 0,
-      hoverElevation: 0,
-      highlightElevation: 0,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(Radii.fab),
-      ),
+    // Flutter's own date picker, made to match: square, today framed,
+    // the chosen day a solid block.
+    datePickerTheme: DatePickerThemeData(
+      backgroundColor: c.surface,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(side: BorderSide(color: c.ink3)),
+      dayShape: const WidgetStatePropertyAll<OutlinedBorder>(square),
+      todayBorder: BorderSide(color: c.ink, width: 2),
     ),
   );
 }

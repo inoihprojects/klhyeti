@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../theme/tokens.dart';
+import 'haptics.dart';
 
 const int kMinuteStep = 5;
 
@@ -174,13 +175,16 @@ class _WheelTimePickerDialogState extends State<_WheelTimePickerDialog> {
   Widget _wheels(KlhyetiColors c) {
     return Stack(
       children: [
-        // The band marking the selected row.
+        // The band marking the selected row: recessed, with a rule above
+        // and below it that can be seen, not only a change of fill.
         Center(
           child: Container(
             height: 40,
             decoration: BoxDecoration(
               color: c.surfaceAlt,
-              borderRadius: BorderRadius.circular(Radii.cell),
+              border: Border.symmetric(
+                horizontal: BorderSide(color: c.ink3),
+              ),
             ),
           ),
         ),
@@ -223,9 +227,14 @@ class _WheelTimePickerDialogState extends State<_WheelTimePickerDialog> {
       itemExtent: 40,
       perspective: 0.002,
       diameterRatio: 1.6,
+      // The rows above and below the chosen one, faded and a little
+      // smaller.
+      overAndUnderCenterOpacity: 0.45,
+      useMagnifier: true,
+      magnification: 1.08,
       physics: const FixedExtentScrollPhysics(),
       onSelectedItemChanged: (index) {
-        HapticFeedback.selectionClick();
+        tick();
         onSelected(index);
       },
       childDelegate: ListWheelChildBuilderDelegate(
@@ -233,12 +242,7 @@ class _WheelTimePickerDialogState extends State<_WheelTimePickerDialog> {
         builder: (context, index) => Center(
           child: Text(
             labelAt(index),
-            style: TextStyle(
-              fontSize: 18,
-              fontWeight: FontWeight.w500,
-              color: c.ink,
-              fontFeatures: tabularFigures,
-            ),
+            style: numeralStyle(size: 18, color: c.ink),
           ),
         ),
       ),

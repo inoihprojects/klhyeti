@@ -63,18 +63,11 @@ class FileSyncService {
     if (result == null || result.files.isEmpty) return null;
 
     final picked = result.files.single;
-    final String content;
-    final pickedBytes = picked.bytes;
-    final pickedPath = picked.path;
-    if (pickedBytes != null) {
-      content = utf8.decode(pickedBytes);
-    } else if (pickedPath != null) {
-      content = await File(pickedPath).readAsString();
-    } else {
-      throw StateError('Picked file exposed neither bytes nor a path.');
-    }
-
-    final payload = SyncPayload.decode(content);
-    return reconcile(repo, payload);
+    final path = picked.path;
+    final Uint8List? bytes = picked.bytes ??
+        (path == null ? null : await File(path).readAsBytes());
+    if (bytes == null) throw const NotASyncFile();
+    return reconcile(
+        repo, SyncPayload.decode(utf8.decode(bytes, allowMalformed: true)));
   }
 }

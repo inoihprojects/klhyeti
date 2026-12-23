@@ -67,7 +67,7 @@ class _HolidaysScreenState extends State<HolidaysScreen> {
           Padding(
             padding: const EdgeInsets.all(Insets.md),
             child: Text('No country by that name.',
-                style: TextStyle(fontSize: 14, color: c.ink3)),
+                style: TextStyle(fontSize: 14, color: c.ink2)),
           ),
       ];
     } else {
@@ -141,7 +141,7 @@ class _HolidaysScreenState extends State<HolidaysScreen> {
                     Text(
                       '${calendar.dayCount} '
                       '${calendar.dayCount == 1 ? 'day' : 'days'}',
-                      style: TextStyle(fontSize: 13, color: c.ink3),
+                      style: TextStyle(fontSize: 13, color: c.ink2),
                     ),
                   ],
                 ),
@@ -167,7 +167,7 @@ class _HolidaysScreenState extends State<HolidaysScreen> {
           'Regional holidays, days off set by decree each year and one-off '
           'holidays aren\'t included, and Islamic dates can be a day off. '
           'An imported calendar can add what is missing.',
-          style: TextStyle(fontSize: 13, color: c.ink3, height: 1.4),
+          style: TextStyle(fontSize: 13, color: c.ink2, height: 1.4),
         ),
       ),
     ];

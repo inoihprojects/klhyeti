@@ -71,15 +71,19 @@ jobs:
           bash tool/post_create.sh
       - run: flutter pub get
       - run: dart run flutter_launcher_icons
-      # One APK per phone processor type instead of one APK containing all
-      # three: each is roughly a third of the size. Almost every current
-      # phone wants the arm64-v8a one.
+      # One APK, for the 64-bit ARM processor in practically every phone
+      # made since about 2017 (arm64-v8a). Until 1.2 there were also 32-bit
+      # ARM and x86_64 ones, which almost no phone needs.
+      # --split-per-abi stays although there is now only one: it is what
+      # gives the APK its version code (2000 + the build number for
+      # arm64-v8a). Without it the code would drop to the bare build number,
+      # and Android would refuse to install the new APK over the old one.
       # --split-debug-info leaves the compiled Dart code's debugging symbols
       # out of the app (here and in the desktop builds below): a smaller
       # download, and nothing the app itself uses. Error messages are
       # unchanged; only a raw crash trace would read as addresses.
-      - run: flutter build apk --release --split-per-abi --split-debug-info=build/debug-info
-      - name: Sign APKs with the release key
+      - run: flutter build apk --release --target-platform android-arm64 --split-per-abi --split-debug-info=build/debug-info
+      - name: Sign the APK with the release key
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -120,7 +124,9 @@ jobs:
       # and the app itself refuses addresses that aren't private ones
       # (lib/sync/lan_address.dart, checked by test/pairing_test.dart).
       # Reminders add showing notifications, restoring them after a
-      # restart and delivering them on the minute.
+      # restart and delivering them on the minute. The tick adds VIBRATE,
+      # and finding paired devices CHANGE_WIFI_MULTICAST_STATE, to hear
+      # their questions over Wi-Fi; Android grants both without asking.
       # This step lists exactly what the APK asks Android for, and fails
       # if that ever includes anything about location, contacts, the
       # camera, the microphone, Bluetooth, the phone or text messages.

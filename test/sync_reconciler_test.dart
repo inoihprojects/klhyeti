@@ -277,6 +277,69 @@ void main() {
     expect((await only(pc)).title, 'Lunch at two');
   });
 
+  // The same words can also come about twice far apart: here the phone
+  // edits its way back to them, past what a history keeps. Until 1.2 one of
+  // the two revisions then took on the other's history, which could leave
+  // two devices each holding the other's version for the older one, and
+  // showing different events for good.
+  test('an event edited back to its old wording reaches every device',
+      () async {
+    final phone = await newDeviceRepo();
+    final tablet = await newDeviceRepo();
+    final desk = await newDeviceRepo();
+    await share(phone, [tablet, desk]);
+
+    for (var i = 0; i < 5; i++) {
+      await retitle(desk, 'Plan $i');
+    }
+    await retitle(desk, 'Moved');
+    await reconcile(phone, await exportAll(desk));
+    // The phone's history now reaches back to the desk's edits, but no
+    // longer to the version all three began with, which the tablet still
+    // has.
+    for (var i = 0; i < maxHistory - 6; i++) {
+      await retitle(phone, 'Draft $i');
+    }
+    await retitle(phone, 'Team lunch');
+
+    final onTablet = await reconcile(tablet, await exportAll(phone));
+    expect(onTablet.conflicts, isEmpty);
+    final onDesk = await reconcile(desk, await exportAll(tablet));
+    expect(onDesk.conflicts, isEmpty);
+    expect((await only(desk)).title, 'Team lunch');
+  });
+
+  test('two devices work out the same revision for one edit', () {
+    expect(sharedRevision('0a', '1b'), sharedRevision('1b', '0a'));
+    expect(sharedRevision('0a', '1b'), hasLength(16));
+    expect(sharedRevision('0a', '1b'), isNot(sharedRevision('0a', '1c')));
+  });
+
+  test('settling leaves alone an event that changed in the meantime',
+      () async {
+    final phone = await newDeviceRepo();
+    final desktop = await newDeviceRepo();
+    await share(phone, [desktop]);
+    await retitle(phone, 'Lunch (phone)');
+    await retitle(desktop, 'Lunch (desktop)');
+    final conflict =
+        (await reconcile(desktop, await exportAll(phone))).conflicts.single;
+
+    await retitle(desktop, 'Changed while choosing');
+    await desktop.resolveConflict(
+        keep: conflict.incoming, other: conflict.local);
+
+    expect((await only(desktop)).title, 'Changed while choosing');
+    final again = await reconcile(desktop, await exportAll(phone));
+    expect(again.conflicts, hasLength(1));
+  });
+
+  test('a file that is no sync file is named as such', () {
+    for (final text in ['', 'hello', '[1, 2]', '{"a": 1}']) {
+      expect(() => SyncPayload.decode(text), throwsA(isA<NotASyncFile>()));
+    }
+  });
+
   test('events from before revisions sync between devices alike',
       () async {
     final a = await newDeviceRepo();
@@ -313,7 +376,7 @@ void main() {
     expect(edited.fastForwarded, 1);
   });
 
-  test('the device with the latest conflicting edit counts as newest', () {
+  test('each conflict suggests its own newest version', () {
     CalendarEvent edited(String id, String device, int minute) {
       return CalendarEvent(
         id: id,
@@ -325,28 +388,28 @@ void main() {
       );
     }
 
-    final conflicts = [
+    // Judged pair by pair, not by whichever device edited last overall:
+    // the first pair's newest is here, the second's there.
+    expect(
       SyncConflict(
         local: edited('a', 'here', 30),
         incoming: edited('a', 'there', 10),
-      ),
+      ).localIsNewest,
+      isTrue,
+    );
+    expect(
       SyncConflict(
         local: edited('b', 'here', 5),
         incoming: edited('b', 'there', 20),
-      ),
-    ];
-
-    // Judged across all conflicts, not one by one: 30 beats 20.
-    expect(localIsNewest(conflicts), isTrue);
-    expect(localIsNewest([conflicts[1]]), isFalse);
+      ).localIsNewest,
+      isFalse,
+    );
     // A tie stays with this device.
     expect(
-      localIsNewest([
-        SyncConflict(
-          local: edited('c', 'here', 7),
-          incoming: edited('c', 'there', 7),
-        ),
-      ]),
+      SyncConflict(
+        local: edited('c', 'here', 7),
+        incoming: edited('c', 'there', 7),
+      ).localIsNewest,
       isTrue,
     );
   });

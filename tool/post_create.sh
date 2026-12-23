@@ -10,15 +10,23 @@
 #    open connections on the local network, and Android has no narrower
 #    permission for that. The app itself refuses any address that isn't a
 #    private one (lib/sync/lan_address.dart).
+#  - switches off Android's automatic backup, which would copy the events
+#    and the pairing keys to the user's cloud account.
 #  - sets Android up for reminders (lib/data/reminders.dart): permission
 #    to restore them after a restart and to deliver them on the minute,
 #    the receivers that do both, the status-bar icon, and the library
 #    desugaring the notification plugin needs on older Android.
+#  - gives Android the vibration tick (lib/widgets/haptics.dart) and lets
+#    it hear paired devices asking where it is (lib/sync/finder.dart): the
+#    VIBRATE and CHANGE_WIFI_MULTICAST_STATE permissions, which Android
+#    grants without asking, and the activity in tool/MainActivity.kt,
+#    which carries the channels for both.
 #
 # The naming edits are best-effort: if a future Flutter version words
 # these files differently, the build still succeeds with the default
-# name. The Android setup is not: without it the app could not pair or
-# remind, so failing to apply it stops the build.
+# name. The Android setup is not: without it the app could not pair,
+# remind or tick, or would be backed up to a cloud, so failing to apply it
+# stops the build.
 set -u
 
 name="${APP_NAME:-Klhyeti}"
@@ -30,21 +38,44 @@ if [ -f "$android_manifest" ]; then
   sed -i.bak "s/android:label=\"klhyeti\"/android:label=\"$name\"/" \
     "$android_manifest" && rm -f "$android_manifest.bak"
   if ! grep -q 'android.permission.INTERNET' "$android_manifest"; then
-    sed -i.bak 's|^\( *\)<application|\1<uses-permission android:name="android.permission.INTERNET" />\n\1<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n\1<uses-permission android:name="android.permission.USE_EXACT_ALARM" />\n\1<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />\n\1<application|' \
+    sed -i.bak 's|^\( *\)<application|\1<uses-permission android:name="android.permission.INTERNET" />\n\1<uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />\n\1<uses-permission android:name="android.permission.USE_EXACT_ALARM" />\n\1<uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />\n\1<uses-permission android:name="android.permission.VIBRATE" />\n\1<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />\n\1<application|' \
+      "$android_manifest" && rm -f "$android_manifest.bak"
+  fi
+  if ! grep -q 'android:allowBackup' "$android_manifest"; then
+    sed -i.bak 's|<application|<application android:allowBackup="false"|' \
       "$android_manifest" && rm -f "$android_manifest.bak"
   fi
   if ! grep -q 'ScheduledNotificationReceiver' "$android_manifest"; then
     sed -i.bak 's|^\( *\)</application>|\1    <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationReceiver" />\n\1    <receiver android:exported="false" android:name="com.dexterous.flutterlocalnotifications.ScheduledNotificationBootReceiver">\n\1        <intent-filter>\n\1            <action android:name="android.intent.action.BOOT_COMPLETED" />\n\1            <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />\n\1            <action android:name="android.intent.action.QUICKBOOT_POWERON" />\n\1            <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />\n\1        </intent-filter>\n\1    </receiver>\n\1</application>|' \
       "$android_manifest" && rm -f "$android_manifest.bak"
   fi
-  for needed in android.permission.INTERNET RECEIVE_BOOT_COMPLETED \
-      USE_EXACT_ALARM ScheduledNotificationReceiver \
-      ScheduledNotificationBootReceiver; do
+  for needed in 'android:allowBackup="false"' \
+      android.permission.INTERNET RECEIVE_BOOT_COMPLETED \
+      USE_EXACT_ALARM android.permission.VIBRATE CHANGE_WIFI_MULTICAST_STATE \
+      ScheduledNotificationReceiver ScheduledNotificationBootReceiver; do
     if ! grep -q "$needed" "$android_manifest"; then
       echo "post_create: could not add $needed to $android_manifest" >&2
       exit 1
     fi
   done
+
+  # The activity, with the tick's and the Wi-Fi channels. Its first line,
+  # the package, is kept from the file flutter create made: it follows
+  # APP_ORG.
+  activity="$(find android/app/src/main -name MainActivity.kt | head -n 1)"
+  package_line=""
+  if [ -n "$activity" ]; then
+    package_line="$(grep -m 1 '^package ' "$activity")"
+  fi
+  if [ -z "$package_line" ]; then
+    echo "post_create: could not find the package of MainActivity.kt" >&2
+    exit 1
+  fi
+  { printf '%s\n\n' "$package_line"; cat tool/MainActivity.kt; } > "$activity"
+  if ! grep -q 'klhyeti/tick' "$activity"; then
+    echo "post_create: could not write $activity" >&2
+    exit 1
+  fi
 
   # The reminders' status-bar icon. Only Dart code names it, so it is
   # also marked to be kept when a release build drops unused resources.
@@ -80,4 +111,4 @@ if [ -f "$linux_app" ]; then
     && rm -f "$linux_app.bak"
 fi
 
-echo "post_create: app name set to $name, Android set up for sync and reminders"
+echo "post_create: app name set to $name, Android set up for sync, reminders and the tick, backup off"

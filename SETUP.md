@@ -2,7 +2,7 @@
 
 ## The easy way: let GitHub build it
 
-Every push makes GitHub build the Android APKs, the Windows app and the
+Every push makes GitHub build the Android APK, the Windows app and the
 Linux app on its own servers (`.github/workflows/build.yml`), and run the
 analyser and tests first. Find the results on the repo's **Actions** tab →
 latest run → **Artifacts**. Nothing needs installing locally. Publishing a
@@ -107,9 +107,9 @@ flutter run -d windows   # from a Windows machine
 ## Trying the sync flow
 
 Install the app on two devices on the same network. On both, open
-Settings → Sync → "Paired devices and sync files" → "Pair a device", type
+Settings → Sync → "Sync" → "Pair a device", type
 one device's address into the other, and confirm that both show the same
-code. After that the chain-link button on the calendar syncs with every
+code. After that the sync button on the calendar syncs with every
 paired device it can reach, and "Automatic sync" in Settings does it by
 itself. If you edit the *same* event on both sides before syncing again,
 you land on the conflict screen instead of a silent overwrite; that's

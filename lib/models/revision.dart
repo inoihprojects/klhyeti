@@ -61,11 +61,25 @@ String newUuid() {
 /// from a device that doesn't send them. Worked out from what every copy
 /// of that version shares, its id and its edit time, so two devices
 /// holding the same old version give it the same revision.
-String legacyRevision(String id, DateTime updatedAt) {
-  final digest = pc.SHA256Digest().process(Uint8List.fromList(utf8.encode(
-      'klhyeti legacy revision|$id|${updatedAt.toUtc().millisecondsSinceEpoch}')));
-  return _hex(digest.sublist(0, 8));
+String legacyRevision(String id, DateTime updatedAt) => _derived(
+    'klhyeti legacy revision|$id|${updatedAt.toUtc().millisecondsSinceEpoch}');
+
+/// The revision that stands for two others whose content is the same: one
+/// edit made twice, on two devices. Worked out from the two alone, so both
+/// devices arrive at it without asking each other.
+///
+/// A revision of its own, rather than one of the two carrying on with a
+/// longer history (as until 1.2): a revision's history must never change
+/// once made. When it could, two versions could come to hold each other
+/// as ancestors, and each device then kept its own for good, silently.
+String sharedRevision(String a, String b) {
+  final bool inOrder = a.compareTo(b) <= 0;
+  return _derived('klhyeti same edit|${inOrder ? a : b}|${inOrder ? b : a}');
 }
+
+String _derived(String text) => _hex(pc.SHA256Digest()
+    .process(Uint8List.fromList(utf8.encode(text)))
+    .sublist(0, 8));
 
 /// [lists] joined in order, without repeats, cut to [maxHistory].
 List<String> mergeHistories(List<List<String>> lists) {

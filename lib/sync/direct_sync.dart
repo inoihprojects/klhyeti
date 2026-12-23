@@ -19,13 +19,20 @@ import 'wire.dart';
 //   connecting device                      listening device
 //   sync: id, secret                ->
 //                                   <-  payload: everything it has
-//     reconciles; its user may settle conflicts now
-//   merged: everything it has now   ->
+//     reconciles
+//   merged: everything it now has   ->
 //                                   <-  done: how many events changed
+//     its user settles any conflicts,
+//     then once more from the top
 //
 // The listening device takes from "merged" every version made on top of
 // its own (see acceptMerged). Conflicts left unsettled stay conflicts on
 // both devices until someone settles them, on either.
+//
+// Nobody is waited for while the two are connected: conflicts are shown
+// after the exchange, and what was settled goes over in a second one.
+// (Until 1.2 the connection stayed open while the user chose, and if it
+// broke in the meantime the listening device was "busy" for ten minutes.)
 //
 // A device already busy with a sync answers "busy" instead, and the
 // caller tries again a moment later.
@@ -78,7 +85,8 @@ class DirectSyncOutcome {
 /// Throws [SocketException] if nothing answers at [endpoint],
 /// [HandshakeException] if something answers that is not [peer],
 /// [DirectSyncBusy] if [peer] is busy, and [DirectSyncFailure] if [peer]
-/// answers but the sync cannot be done.
+/// answers but the sync cannot be done. Whatever was settled by then is
+/// kept, and reaches [peer] with the next sync.
 Future<DirectSyncOutcome> syncWithPeer({
   required EventRepository repo,
   required String deviceName,
@@ -87,16 +95,47 @@ Future<DirectSyncOutcome> syncWithPeer({
   Future<bool> Function(ReconcileResult result)? settle,
   Duration connectTimeout = const Duration(seconds: 8),
 }) async {
-  final socket = await SecureSocket.connect(
-    endpoint.address,
-    endpoint.port,
-    context: SecurityContext(withTrustedRoots: false),
-    // No certificate authority vouches for a device's certificate, so
-    // TLS always asks here. The answer is yes for exactly one
-    // certificate: the one stored when the two devices were paired.
-    onBadCertificate: (certificate) =>
-        sameBytes(certificate.der, peer.certDer),
-    timeout: connectTimeout,
+  var changedHere = 0;
+  var changedThere = 0;
+  while (true) {
+    final (ReconcileResult result, int applied) = await _exchange(
+      repo: repo,
+      deviceName: deviceName,
+      peer: peer,
+      endpoint: endpoint,
+      connectTimeout: connectTimeout,
+    );
+    changedHere += result.totalApplied;
+    changedThere += applied;
+    final int conflicts = result.conflicts.length;
+    if (conflicts == 0 || settle == null || !await settle(result)) {
+      return DirectSyncOutcome(
+        peerId: peer.deviceId,
+        peerName: peer.name,
+        changedHere: changedHere,
+        changedThere: changedThere,
+        unsettled: conflicts == 0 ? null : result,
+      );
+    }
+    changedHere += conflicts;
+  }
+}
+
+/// One exchange with [peer]: what came of its events here, and how many
+/// events changed there.
+Future<(ReconcileResult, int)> _exchange({
+  required EventRepository repo,
+  required String deviceName,
+  required PairedDevice peer,
+  required LanEndpoint endpoint,
+  required Duration connectTimeout,
+}) async {
+  final socket = await connectSecurely(
+    endpoint,
+    within: connectTimeout,
+    // Yes to exactly one certificate: the one stored when the two devices
+    // were paired.
+    accept: (certificate) => sameBytes(certificate.der, peer.certDer),
   );
   final wire =
       Wire(socket, limit: _maxSyncBytes, failure: DirectSyncFailure.new);
@@ -133,31 +172,16 @@ Future<DirectSyncOutcome> syncWithPeer({
     }
 
     final result = await reconcile(repo, theirs);
-    var settled = result.conflicts.isEmpty;
-    if (!settled && settle != null) settled = await settle(result);
-
-    final mine = SyncPayload(
-      deviceId: repo.deviceId,
-      deviceName: deviceName,
-      generatedAt: DateTime.now().toUtc(),
-      events: await repo.allEventsForExport(),
-    );
+    final mine = await _everything(repo, deviceName);
     wire.send({'t': 'merged', 'payload': mine.toJson()});
 
     final done = await wire.read(_stepTimeout);
     if (done['t'] != 'done') {
       throw const DirectSyncFailure('The other device did not finish.');
     }
-    final changedThere = done['applied'];
+    final applied = done['applied'];
     await wire.close();
-    return DirectSyncOutcome(
-      peerId: peer.deviceId,
-      peerName: peer.name,
-      changedHere: result.totalApplied +
-          (settled ? result.conflicts.length : 0),
-      changedThere: changedThere is int ? changedThere : null,
-      unsettled: settled ? null : result,
-    );
+    return (result, applied is int ? applied : 0);
   } catch (_) {
     await wire.abandon();
     rethrow;
@@ -166,34 +190,26 @@ Future<DirectSyncOutcome> syncWithPeer({
 
 /// Answers one incoming connection as the listening device.
 ///
-/// With [busy], only says so and hangs up. Completes with null when no
-/// sync took place (busy, or called off by an older version), and throws
-/// if the caller is not a paired device or the exchange breaks. Records
-/// the caller's address, so this device can reach it next time.
+/// [begin] is asked once the caller has proved to be a paired device, and
+/// returns false if this device is in another sync: the caller is then told
+/// so. Asked only then, so that nothing but a paired device can keep this
+/// one busy.
+///
+/// Completes with null when no sync took place (busy, or called off by an
+/// older version), and throws if the caller is not a paired device or the
+/// exchange breaks. Records the caller's address, so this device can reach
+/// it next time.
 Future<DirectSyncOutcome?> serveSync({
   required SecureSocket socket,
   required EventRepository repo,
   required String deviceName,
   required PeerRepository peers,
-  bool busy = false,
+  required bool Function() begin,
 }) async {
   // Until the caller has proved who it is, it gets to send very little.
   final wire =
       Wire(socket, limit: _maxHelloBytes, failure: DirectSyncFailure.new);
   try {
-    if (busy) {
-      // Read the greeting first: hanging up on unread data can make the
-      // connection reset before "busy" is read at the other end.
-      try {
-        await wire.read(_stepTimeout);
-      } catch (_) {
-        // Whatever it was, the answer is the same.
-      }
-      wire.send({'t': 'busy'});
-      await wire.close();
-      return null;
-    }
-
     final hello = await wire.read(_stepTimeout);
     final id = hello['id'];
     final secret = hello['secret'];
@@ -222,19 +238,18 @@ Future<DirectSyncOutcome?> serveSync({
       throw const DirectSyncFailure(
           'A device that is not paired tried to sync.');
     }
+    if (!begin()) {
+      wire.send({'t': 'busy'});
+      await wire.close();
+      return null;
+    }
     wire.limit = _maxSyncBytes;
     final String callerAddress = socket.remoteAddress.address;
 
-    final sent = SyncPayload(
-      deviceId: repo.deviceId,
-      deviceName: deviceName,
-      generatedAt: DateTime.now().toUtc(),
-      events: await repo.allEventsForExport(),
-    );
+    final sent = await _everything(repo, deviceName);
     wire.send({'t': 'payload', 'payload': sent.toJson()});
 
-    // The other device's user may be looking at conflicts now.
-    final next = await wire.read(_decisionTimeout);
+    final next = await wire.read(_mergeTimeout);
     if (next['t'] != 'merged') {
       await wire.close();
       return null;
@@ -261,9 +276,22 @@ Future<DirectSyncOutcome?> serveSync({
 }
 
 const Duration _stepTimeout = Duration(seconds: 30);
-const Duration _decisionTimeout = Duration(minutes: 10);
+
+/// How long the listening device waits for "merged". Longer than a step:
+/// Klhyeti 1.1 shows its user the conflicts before sending it.
+const Duration _mergeTimeout = Duration(minutes: 2);
 const int _maxHelloBytes = 4 * 1024;
 const int _maxSyncBytes = 64 * 1024 * 1024;
+
+/// All this device's events, ready to send.
+Future<SyncPayload> _everything(
+        EventRepository repo, String deviceName) async =>
+    SyncPayload(
+      deviceId: repo.deviceId,
+      deviceName: deviceName,
+      generatedAt: DateTime.now().toUtc(),
+      events: await repo.allEventsForExport(),
+    );
 
 SyncPayload _payload(Map<String, Object?> message, String type) {
   final body = message['payload'];

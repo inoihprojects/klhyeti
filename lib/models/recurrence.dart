@@ -46,14 +46,13 @@ class Recurrence {
   });
 
   Recurrence copyWith({
-    RepeatUnit? unit,
     int? interval,
     Set<int>? weekdays,
     bool clearUntil = false,
     int? until,
   }) {
     return Recurrence(
-      unit: unit ?? this.unit,
+      unit: unit,
       interval: interval ?? this.interval,
       weekdays: weekdays ?? this.weekdays,
       weekStartsMonday: weekStartsMonday,

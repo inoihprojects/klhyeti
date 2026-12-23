@@ -54,10 +54,26 @@ class SyncPayload {
 
   String encode() => const JsonEncoder.withIndent('  ').convert(toJson());
 
+  /// Reads a sync file. Throws [NewerSyncFormat] or [NotASyncFile].
   factory SyncPayload.decode(String source) {
-    final decoded = jsonDecode(source) as Map;
-    return SyncPayload.fromJson(decoded.cast<String, Object?>());
+    try {
+      final decoded = jsonDecode(source) as Map;
+      return SyncPayload.fromJson(decoded.cast<String, Object?>());
+    } on NewerSyncFormat {
+      rethrow;
+    } catch (_) {
+      // Not JSON, or JSON of some other kind.
+      throw const NotASyncFile();
+    }
   }
+}
+
+/// Some other file, or a damaged one.
+class NotASyncFile implements Exception {
+  const NotASyncFile();
+
+  @override
+  String toString() => 'That is not a Klhyeti sync file.';
 }
 
 /// A sync file written by a later version of Klhyeti than this one.

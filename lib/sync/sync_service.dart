@@ -3,11 +3,13 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 
 import '../data/event_repository.dart';
 import '../data/peer_repository.dart';
 import '../data/settings_repository.dart';
 import 'direct_sync.dart';
+import 'finder.dart';
 import 'lan_address.dart';
 import 'sync_reconciler.dart';
 
@@ -30,26 +32,29 @@ class SyncReport {
     if (alreadyRunning) return 'A sync is already running.';
     final parts = <String>[];
     if (synced.isNotEmpty) {
-      parts.add('Synced with ${_names(synced.map((o) => o.peerName))}.');
+      parts.add('Synced with ${quotedNames(synced.map((o) => o.peerName))}.');
     }
     final left = [
       for (final o in synced)
         if (o.unsettled != null) o.peerName,
     ];
-    if (left.isNotEmpty) parts.add('Conflicts with ${_names(left)} left for later.');
+    if (left.isNotEmpty) {
+      parts.add('Conflicts with ${quotedNames(left)} left for later.');
+    }
     if (unreachable.isNotEmpty) {
-      parts.add('Couldn\'t reach ${_names(unreachable)}: Klhyeti has to be '
-          'open there, on the same network.');
+      parts.add('Couldn\'t reach ${quotedNames(unreachable)}: Klhyeti has to '
+          'be open there, on the same network.');
     }
     parts.addAll(failed);
     return parts.isEmpty ? 'Nothing to sync with.' : parts.join(' ');
   }
+}
 
-  static String _names(Iterable<String> names) {
-    final list = [for (final name in names) '"$name"'];
-    if (list.length < 2) return list.join();
-    return '${list.sublist(0, list.length - 1).join(', ')} and ${list.last}';
-  }
+/// '"Phone"', '"Phone" and "Laptop"', '"A", "B" and "C"'.
+String quotedNames(Iterable<String> names) {
+  final list = [for (final name in names) '"$name"'];
+  if (list.length < 2) return list.join();
+  return '${list.sublist(0, list.length - 1).join(', ')} and ${list.last}';
 }
 
 /// Direct sync for the whole app, for as long as it runs.
@@ -60,10 +65,15 @@ class SyncReport {
 /// local network addresses are accepted.
 ///
 /// [syncAll] syncs with every paired device it can reach, at the address
-/// each was last seen at. With automatic sync on, that also happens when
+/// each was last seen at, or, for one not there, wherever it answers from
+/// when the local network is asked ([find], lib/sync/finder.dart). While
+/// listening, this device answers such questions from its own paired
+/// devices. With automatic sync on, syncing also happens when
 /// the app opens and a few seconds after each change made on this device.
 /// Automatic syncs never interrupt with the conflict screen: conflicts
-/// are kept in [unsettledWith] for the calendar to point out.
+/// are kept in [unsettledWith] for the calendar to point out. One that
+/// can't reach a device tries again a little later, twice more, since a
+/// phone just unlocked is often still finding its Wi-Fi.
 ///
 /// One sync runs at a time. A device that is busy answers "busy", and the
 /// caller lets go, waits a random moment and tries again, so two devices
@@ -88,11 +98,22 @@ class SyncService extends ChangeNotifier {
   bool _busy = false;
   bool _autoSyncWasOn = false;
   Timer? _afterEdit;
+  Timer? _retry;
+  int _retriesDone = 0;
   final Map<String, ReconcileResult> _unsettled = {};
   final Random _random = Random();
+  late final DeviceFinder _finder = DeviceFinder(paired: peers.all);
 
   static const Duration _editDelay = Duration(seconds: 4);
   static const Duration _connectTimeout = Duration(seconds: 4);
+
+  /// After an automatic sync that couldn't reach a paired device (or found
+  /// another sync running): wait this long and try again, then the next,
+  /// then wait for the next reason to sync.
+  static const List<Duration> _retryDelays = [
+    Duration(seconds: 15),
+    Duration(minutes: 1),
+  ];
 
   bool get listening => _server != null;
   List<String> get addresses => _addresses;
@@ -110,16 +131,19 @@ class SyncService extends ChangeNotifier {
     repo.edits.addListener(_onLocalEdit);
     settings.addListener(_onSettingsChanged);
     await refresh();
-    if (settings.autoSync) unawaited(syncAll());
+    unawaited(_autoSync());
   }
 
   @override
   void dispose() {
     _afterEdit?.cancel();
+    _retry?.cancel();
     repo.edits.removeListener(_onLocalEdit);
     settings.removeListener(_onSettingsChanged);
     _incoming?.cancel();
     _server?.close();
+    _finder.close();
+    unawaited(_hearBroadcasts(false));
     super.dispose();
   }
 
@@ -131,22 +155,27 @@ class SyncService extends ChangeNotifier {
     _active = active;
     if (active) {
       await refresh();
-      if (settings.autoSync) unawaited(syncAll());
+      unawaited(_autoSync());
     } else {
       _afterEdit?.cancel();
+      _retry?.cancel();
       await _stopListening();
       notifyListeners();
     }
   }
 
-  /// Listens, or stops, to match the paired devices. Call after pairing
-  /// or removing one.
+  /// Listens, or stops, to match the paired devices, and reads this
+  /// device's addresses afresh: a change of network gives it new ones,
+  /// while the listening socket, open on all of them, carries on. Call
+  /// after pairing or removing a device, and when showing the addresses.
   Future<void> refresh() async {
     final paired = await peers.all();
+    _forgetUnpaired(paired);
     if (paired.isEmpty || !_active || _pausedForPairing) {
       await _stopListening();
     } else {
       await _startListening();
+      _addresses = await localLanAddresses();
     }
     notifyListeners();
   }
@@ -166,6 +195,9 @@ class SyncService extends ChangeNotifier {
   /// Syncs with every paired device that answers. [settle], when given,
   /// is shown each device's conflicts in turn (the user pressed Sync and
   /// is there to answer); left out, conflicts wait.
+  ///
+  /// A device not at the address it was last seen at is looked for on the
+  /// local network ([find]) and, if it answers, synced with there.
   Future<SyncReport> syncAll({
     Future<bool> Function(ReconcileResult result)? settle,
   }) async {
@@ -174,24 +206,47 @@ class SyncService extends ChangeNotifier {
     final synced = <DirectSyncOutcome>[];
     final unreachable = <String>[];
     final failed = <String>[];
+
+    // False when nothing that is [peer] answered at [endpoint]: nothing at
+    // all, or something else (its certificate was not the pinned one).
+    Future<bool> reached(PairedDevice peer, LanEndpoint endpoint) async {
+      try {
+        synced.add(await _syncOne(peer, endpoint, settle));
+      } on DirectSyncBusy {
+        unreachable.add(peer.name);
+      } on DirectSyncFailure catch (e) {
+        failed.add('"${peer.name}": ${e.message}');
+      } on IOException {
+        return false;
+      } on TimeoutException {
+        return false;
+      } on Exception {
+        // Nothing expected; said, rather than left to end the other
+        // devices' syncs along with this one.
+        failed.add('"${peer.name}": the sync broke off.');
+      }
+      return true;
+    }
+
     try {
-      for (final peer in await peers.all()) {
+      final paired = await peers.all();
+      _forgetUnpaired(paired);
+      final missing = <PairedDevice>[];
+      for (final peer in paired) {
         final String? address = peer.address;
         final endpoint = address == null ? null : parseLanEndpoint(address);
-        if (endpoint == null) {
-          unreachable.add(peer.name);
-          continue;
+        if (endpoint == null || !await reached(peer, endpoint)) {
+          missing.add(peer);
         }
-        try {
-          synced.add(await _syncOne(peer, endpoint, settle));
-        } on DirectSyncBusy {
-          unreachable.add(peer.name);
-        } on DirectSyncFailure catch (e) {
-          failed.add('"${peer.name}": ${e.message}');
-        } on IOException {
-          unreachable.add(peer.name);
-        } on TimeoutException {
-          unreachable.add(peer.name);
+      }
+      if (missing.isNotEmpty) {
+        final found = await find(missing);
+        for (final peer in missing) {
+          final String? address = found[peer.deviceId];
+          final endpoint = address == null ? null : parseLanEndpoint(address);
+          if (endpoint == null || !await reached(peer, endpoint)) {
+            unreachable.add(peer.name);
+          }
         }
       }
     } finally {
@@ -202,6 +257,22 @@ class SyncService extends ChangeNotifier {
       unreachable: unreachable,
       failed: failed,
     );
+  }
+
+  /// Asks the local network where [devices] are (every paired device when
+  /// left out), and remembers the address each that answers is at now.
+  /// Returns those addresses, by device id. Takes about a second and a
+  /// half when some don't answer.
+  Future<Map<String, String>> find([List<PairedDevice>? devices]) async {
+    final List<PairedDevice> looking = devices ?? await peers.all();
+    final found = await _finder.find(looking);
+    final addresses = <String, String>{};
+    for (final entry in found.entries) {
+      final String address = entry.value.address;
+      await peers.setAddress(entry.key, address);
+      addresses[entry.key] = address;
+    }
+    return addresses;
   }
 
   /// Syncs with one device at an address the user gave. Throws as
@@ -230,6 +301,16 @@ class SyncService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Drops the conflicts left with devices that are no longer paired. A
+  /// removed device can't be synced with again, so its conflicts could
+  /// never be settled, and the calendar would point them out for ever.
+  void _forgetUnpaired(List<PairedDevice> paired) {
+    final ids = {for (final peer in paired) peer.deviceId};
+    final int before = _unsettled.length;
+    _unsettled.removeWhere((id, _) => !ids.contains(id));
+    if (_unsettled.length != before) notifyListeners();
+  }
+
   String _format(LanEndpoint endpoint) => endpoint.port == defaultSyncPort
       ? endpoint.address.address
       : '${endpoint.address.address}:${endpoint.port}';
@@ -256,7 +337,6 @@ class SyncService extends ChangeNotifier {
         } else {
           _unsettled[peer.deviceId] = unsettled;
         }
-        if (outcome.changedHere > 0) repo.markSynced();
         return outcome;
       } on DirectSyncBusy {
         if (attempt == 2) rethrow;
@@ -276,20 +356,30 @@ class SyncService extends ChangeNotifier {
   void _onLocalEdit() {
     if (!settings.autoSync || !_active) return;
     _afterEdit?.cancel();
-    _afterEdit = Timer(_editDelay, _syncAfterEdit);
-  }
-
-  Future<void> _syncAfterEdit() async {
-    final report = await syncAll();
-    // Busy with another sync, which may have started before the edit:
-    // try again shortly rather than let the edit wait for the next one.
-    if (report.alreadyRunning) _onLocalEdit();
+    _afterEdit = Timer(_editDelay, _autoSync);
   }
 
   void _onSettingsChanged() {
     final on = settings.autoSync;
-    if (on && !_autoSyncWasOn && _active) unawaited(syncAll());
+    if (on && !_autoSyncWasOn) unawaited(_autoSync());
     _autoSyncWasOn = on;
+  }
+
+  /// An automatic sync, for any of its reasons: opening, coming back to
+  /// the foreground, being turned on, a change made here. Never asks
+  /// anything. If a paired device couldn't be reached, or another sync
+  /// was already running (which may have started before the change), it
+  /// tries again after each of [_retryDelays]; a new reason to sync
+  /// starts that count again.
+  Future<void> _autoSync({bool retrying = false}) async {
+    if (!settings.autoSync || !_active) return;
+    _retry?.cancel();
+    if (!retrying) _retriesDone = 0;
+    final report = await syncAll();
+    final bool missed = report.alreadyRunning || report.unreachable.isNotEmpty;
+    if (!missed || !_active || _retriesDone >= _retryDelays.length) return;
+    _retry = Timer(_retryDelays[_retriesDone++],
+        () => unawaited(_autoSync(retrying: true)));
   }
 
   Future<void> _startListening() async {
@@ -297,7 +387,6 @@ class SyncService extends ChangeNotifier {
     _starting = true;
     try {
       final identity = await peers.identity();
-      _addresses = await localLanAddresses();
       // The pairing screen lets go of the port a moment after it closes,
       // so the first tries can find it still taken.
       for (var attempt = 0;
@@ -317,6 +406,12 @@ class SyncService extends ChangeNotifier {
           // A connection that fails its TLS handshake arrives as an error
           // on this stream; listening carries on.
           _incoming = server.listen(_onIncoming, onError: (Object _) {});
+          // And, as long as it listens, it answers paired devices asking
+          // where it is.
+          await _finder.listen();
+          if (_finder.listeningPort != null) {
+            unawaited(_hearBroadcasts(true));
+          }
         } on SocketException {
           await Future<void>.delayed(const Duration(milliseconds: 500));
         }
@@ -334,8 +429,27 @@ class SyncService extends ChangeNotifier {
     final server = _server;
     _incoming = null;
     _server = null;
+    _addresses = const [];
+    _finder.close();
+    unawaited(_hearBroadcasts(false));
     await incoming?.cancel();
     await server?.close();
+  }
+
+  /// Android's Wi-Fi drops broadcasts, paired devices' questions among
+  /// them, unless some app holds a "multicast lock" (tool/MainActivity.kt).
+  /// It is held while this device answers, and only then.
+  static const MethodChannel _wifi = MethodChannel('klhyeti/wifi');
+
+  Future<void> _hearBroadcasts(bool hear) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _wifi.invokeMethod<void>(hear ? 'hold' : 'release');
+    } on PlatformException {
+      // No Wi-Fi, or not allowed: questions go unheard, syncing still works.
+    } on MissingPluginException {
+      // Built without tool/MainActivity.kt.
+    }
   }
 
   Future<void> _onIncoming(SecureSocket socket) async {
@@ -349,34 +463,43 @@ class SyncService extends ChangeNotifier {
       socket.destroy();
       return;
     }
-    if (_busy) {
-      try {
-        await serveSync(
-          socket: socket,
-          repo: repo,
-          deviceName: settings.deviceName,
-          peers: peers,
-          busy: true,
-        );
-      } catch (_) {
-        // It was told, or it went away; either way, nothing to do.
-      }
-      return;
-    }
-    _setBusy(true);
+    var serving = false;
     try {
       final outcome = await serveSync(
         socket: socket,
         repo: repo,
         deviceName: settings.deviceName,
         peers: peers,
+        begin: () {
+          if (_busy) return false;
+          serving = true;
+          _setBusy(true);
+          return true;
+        },
       );
-      if (outcome != null && outcome.changedHere > 0) repo.markSynced();
+      if (outcome != null) await _forgetSettled(outcome.peerId);
     } catch (_) {
-      // A failed incoming sync changes nothing here, and the device that
-      // started it says so to its user.
+      // Whatever a failed incoming sync had taken in is whole and stays,
+      // and the device that started it says to its user that it failed.
     } finally {
-      _setBusy(false);
+      if (serving) _setBusy(false);
     }
+  }
+
+  /// Drops the conflicts kept for [peerId] once its user has settled them
+  /// over there and the result has arrived here: each event now is, or was
+  /// made on top of, the version that was in the way.
+  Future<void> _forgetSettled(String peerId) async {
+    final kept = _unsettled[peerId];
+    if (kept == null) return;
+    for (final conflict in kept.conflicts) {
+      final now = await repo.getById(conflict.local.id);
+      if (now != null &&
+          now.rev != conflict.incoming.rev &&
+          !now.descendsFrom(conflict.incoming)) {
+        return; // still to be settled
+      }
+    }
+    if (_unsettled.remove(peerId) != null) notifyListeners();
   }
 }

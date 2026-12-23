@@ -1,6 +1,6 @@
+import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -9,13 +9,17 @@ import '../data/holiday_repository.dart';
 import '../data/reminders.dart';
 import '../data/settings_repository.dart';
 import '../models/calendar_event.dart';
+import '../models/wording.dart';
 import '../sync/sync_reconciler.dart';
 import '../sync/sync_service.dart';
 import '../theme/tokens.dart';
 import '../widgets/continuous_month_grid.dart';
 import '../widgets/event_list.dart';
 import '../widgets/event_sheet.dart';
+import '../widgets/haptics.dart';
+import '../widgets/metal_background.dart';
 import '../widgets/month_grid.dart';
+import '../widgets/paging.dart';
 import '../widgets/settings_rows.dart' show chooseOne;
 import '../widgets/tap_fade.dart';
 import 'conflict_resolution_screen.dart';
@@ -24,19 +28,20 @@ import 'settings_screen.dart';
 import 'sync_screen.dart';
 import 'year_screen.dart';
 
-/// The sheet's resting height on a day with events: the handle, the date
-/// and about two events.
-const double _peekWithEvents = 200;
+/// The event sheet may take up to this share of the space under the month
+/// bar on a phone...
+const double _sheetMaxShare = 0.5;
 
-/// On an empty day the sheet rests as a slim bar (handle and date only),
-/// out of the calendar's way.
-const double _peekEmpty = 72;
+/// ...and always leaves each of the paged grid's six rows at least this
+/// tall: room for a day's number and dots.
+const double _minRowHeight = 44;
 
-/// The resting height never takes more than this share of the space
-/// below the month bar, however short the window.
-const double _peekMaxFraction = 0.4;
+/// Continuous rows keep one height whatever the day: six weeks fit above a
+/// sheet holding the day's bar and two events. A shorter sheet shows more
+/// weeks, a taller one fewer, with the selected week kept in view.
+const double _referenceSheet =
+    EventSheet.headerHeight + 2 * EventRow.typicalHeight;
 
-const double _sheetMaxFraction = 0.92;
 const double _wideLayoutBreakpoint = 900;
 
 class CalendarScreen extends StatefulWidget {
@@ -62,29 +67,40 @@ class CalendarScreen extends StatefulWidget {
 }
 
 class _CalendarScreenState extends State<CalendarScreen>
-    with SingleTickerProviderStateMixin {
+    with WidgetsBindingObserver {
   late DateTime _focusedMonth;
   late DateTime _selectedDay;
   late DateTime _today;
 
+  /// Goes off when the day is over: see [_checkToday].
+  Timer? _midnight;
+
   Map<DateTime, int> _counts = const {};
+  Map<DateTime, DaySpan> _spans = const {};
+
+  /// The months [_counts] and [_spans] cover: from the first day of one
+  /// month up to, not including, the first day of another. And the months
+  /// of the load under way, if any.
+  DateTime? _marksFrom;
+  DateTime? _marksTo;
+  DateTime? _loadingFrom;
+  DateTime? _loadingTo;
+  int _marksRequest = 0;
+
+  /// The selected day's events; null while they load.
   List<CalendarEvent>? _events;
 
-  /// Whether the sheet rests at its taller height. Follows the selected
-  /// day's events once they have loaded, and holds still while loading so
-  /// the sheet doesn't dip and rise on every tap.
-  bool _restTall = true;
+  /// The last events loaded, for whichever day: the sheet keeps their
+  /// height while the next day's load, instead of dipping and rising.
+  List<CalendarEvent> _lastEvents = const [];
 
   int _lastDirection = 1;
-  DateTime _lastWheelAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   /// For the continuous grid: a new object whenever a month should be
   /// brought into view (arrows, Today, the year view).
   MonthJump? _monthJump;
 
-  /// 0 = the sheet at rest, 1 = fully open.
-  late final AnimationController _sheetOpen = AnimationController(vsync: this);
-  final ScrollController _sheetList = ScrollController();
+  final ScrollController _dayList = ScrollController();
 
   bool get _continuous => widget.settings.continuousMonths;
 
@@ -103,17 +119,20 @@ class _CalendarScreenState extends State<CalendarScreen>
     // background, started by this device or another.
     widget.repo.addListener(_reload);
     widget.sync.addListener(_redraw);
+    WidgetsBinding.instance.addObserver(this);
+    _checkToday();
     _reload();
   }
 
   @override
   void dispose() {
+    _midnight?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     widget.settings.removeListener(_redraw);
     widget.holidays.removeListener(_redraw);
     widget.repo.removeListener(_reload);
     widget.sync.removeListener(_redraw);
-    _sheetOpen.dispose();
-    _sheetList.dispose();
+    _dayList.dispose();
     super.dispose();
   }
 
@@ -121,20 +140,69 @@ class _CalendarScreenState extends State<CalendarScreen>
     if (mounted) setState(() {});
   }
 
-  Future<void> _reload() async {
-    await Future.wait([_loadCounts(), _loadEvents()]);
+  /// Coming back to Klhyeti: it may have been away overnight, asleep, when
+  /// no timer runs.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _checkToday();
   }
 
-  Future<void> _loadCounts() async {
-    // A month either side, so the neighbouring days shown in the grid also
-    // get their dots.
+  /// Moves today's frame on when the day has changed, and sets the timer
+  /// for the next midnight. A selection still on the old today goes along;
+  /// one the user has moved elsewhere stays.
+  void _checkToday() {
+    final now = DateTime.now();
+    final tomorrow = DateTime(now.year, now.month, now.day + 1);
+    _midnight?.cancel();
+    _midnight = Timer(
+        tomorrow.difference(now) + const Duration(seconds: 1), _checkToday);
+    final today = dayOnly(now);
+    if (today == _today) return;
+    final bool along = _selectedDay == _today;
+    setState(() => _today = today);
+    if (along) _selectDay(today);
+  }
+
+  Future<void> _reload() async {
+    await Future.wait([_loadCounts(again: true), _loadEvents()]);
+  }
+
+  /// Loads the dots and span lines for four months either side of the one
+  /// shown, unless those around it (a month before, two after, for the
+  /// days of neighbouring months the grid shows) are loaded already.
+  /// [again] reloads them anyway, after events changed.
+  ///
+  /// So a hard fling past a dozen months costs a few loads, and as many
+  /// redraws of the weeks on screen, instead of a dozen.
+  Future<void> _loadCounts({bool again = false}) async {
     final month = _focusedMonth;
-    final start = DateTime(month.year, month.month - 1, 1);
-    final end = DateTime(month.year, month.month + 2, 1);
-    final counts = await widget.repo.eventCountsInRange(start, end);
-    // While scrolling, several loads overlap; only the newest counts.
-    if (!mounted || month != _focusedMonth) return;
-    setState(() => _counts = counts);
+    final needFrom = DateTime(month.year, month.month - 1, 1);
+    final needTo = DateTime(month.year, month.month + 2, 1);
+    bool covers(DateTime? from, DateTime? to) =>
+        from != null &&
+        to != null &&
+        !needFrom.isBefore(from) &&
+        !needTo.isAfter(to);
+    if (!again &&
+        (covers(_marksFrom, _marksTo) || covers(_loadingFrom, _loadingTo))) {
+      return;
+    }
+    final start = DateTime(month.year, month.month - 4, 1);
+    final end = DateTime(month.year, month.month + 5, 1);
+    // While scrolling, loads can overlap; only the newest counts.
+    final int request = ++_marksRequest;
+    _loadingFrom = start;
+    _loadingTo = end;
+    final marks = await widget.repo.dayMarksInRange(start, end);
+    if (!mounted || request != _marksRequest) return;
+    _loadingFrom = null;
+    _loadingTo = null;
+    setState(() {
+      _counts = marks.counts;
+      _spans = marks.spans;
+      _marksFrom = start;
+      _marksTo = end;
+    });
   }
 
   Future<void> _loadEvents() async {
@@ -143,7 +211,7 @@ class _CalendarScreenState extends State<CalendarScreen>
     if (!mounted || day != _selectedDay) return;
     setState(() {
       _events = events;
-      _restTall = events.isNotEmpty;
+      _lastEvents = events;
     });
   }
 
@@ -169,8 +237,10 @@ class _CalendarScreenState extends State<CalendarScreen>
   }
 
   /// The continuous grid names the month that fills most of the screen.
+  /// A tick marks crossing into another month.
   void _onVisibleMonthChanged(DateTime month) {
     if (month == _focusedMonth) return;
+    tick();
     setState(() => _focusedMonth = month);
     _loadCounts();
   }
@@ -189,13 +259,12 @@ class _CalendarScreenState extends State<CalendarScreen>
       _selectedDay = normalised;
       _events = null;
     });
-    if (_sheetList.hasClients) _sheetList.jumpTo(0);
+    if (_dayList.hasClients) _dayList.jumpTo(0);
     _loadEvents();
   }
 
   void _goToToday() {
-    final now = DateTime.now();
-    _today = dayOnly(now);
+    _checkToday();
     _selectDay(_today);
     _goToMonth(DateTime(_today.year, _today.month));
   }
@@ -203,14 +272,14 @@ class _CalendarScreenState extends State<CalendarScreen>
   Future<void> _openEditor(CalendarEvent? event) async {
     CalendarEvent? existing = event;
     bool onlyThisDate = false;
-    // One date of a repeating event: that date, or the whole schedule?
+    // One date of a repeating event: that date, or all of them?
     if (event != null && event.occurrenceDay != null) {
       final which = await chooseOne<bool>(
         context,
         title: event.title,
         options: {
           true: 'Only ${dayHeading(event.startAt.toLocal())}',
-          false: 'The whole schedule',
+          false: 'All dates',
         },
       );
       if (which == null || !mounted) return;
@@ -221,8 +290,10 @@ class _CalendarScreenState extends State<CalendarScreen>
         if (existing == null || !mounted) return;
       }
     }
-    final changed = await Navigator.of(context).push<bool>(
-      MaterialPageRoute(
+    // What it saves or deletes comes back through the repository, which
+    // tells this screen (see [initState]).
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
         builder: (_) => EventEditScreen(
           repo: widget.repo,
           settings: widget.settings,
@@ -233,9 +304,7 @@ class _CalendarScreenState extends State<CalendarScreen>
         ),
       ),
     );
-    if (changed == true) await _reload();
   }
-
 
   Future<void> _openYearView() async {
     final month = await Navigator.of(context).push<DateTime>(
@@ -245,6 +314,7 @@ class _CalendarScreenState extends State<CalendarScreen>
           settings: widget.settings,
           holidays: widget.holidays,
           year: _focusedMonth.year,
+          focusedMonth: _focusedMonth,
           today: _today,
         ),
       ),
@@ -252,11 +322,8 @@ class _CalendarScreenState extends State<CalendarScreen>
     if (month != null) _goToMonth(month);
   }
 
-  Future<void> _openRoute(Widget screen) async {
-    await Navigator.of(context)
-        .push(MaterialPageRoute(builder: (_) => screen));
-    if (mounted) await _reload();
-  }
+  Future<void> _openRoute(Widget screen) => Navigator.of(context)
+      .push<void>(MaterialPageRoute<void>(builder: (_) => screen));
 
   /// The sync button: syncs with every paired device it can reach, or,
   /// with none paired yet, opens the screen where pairing is done.
@@ -281,35 +348,12 @@ class _CalendarScreenState extends State<CalendarScreen>
   /// The user pressed Sync and is here, so conflicts are shown at once.
   Future<bool> _settle(ReconcileResult result) async {
     if (!mounted) return false;
-    final settled = await Navigator.of(context).push<bool>(
-      MaterialPageRoute<bool>(
-        builder: (_) => ConflictResolutionScreen(
-          repo: widget.repo,
-          settings: widget.settings,
-          result: result,
-        ),
-      ),
+    return ConflictResolutionScreen.show(
+      context,
+      repo: widget.repo,
+      settings: widget.settings,
+      result: result,
     );
-    return settled == true;
-  }
-
-  /// 1, or -1 when the user has reversed paging in Settings.
-  int get _scrollSign => widget.settings.reverseMonthScroll ? -1 : 1;
-
-  void _handleWheel(PointerSignalEvent event) {
-    if (event is! PointerScrollEvent) return;
-    final now = DateTime.now();
-    if (now.difference(_lastWheelAt).inMilliseconds < 90) return;
-    if (event.scrollDelta.dy.abs() < 1) return;
-    _lastWheelAt = now;
-    _stepMonth((event.scrollDelta.dy > 0 ? 1 : -1) * _scrollSign);
-  }
-
-  void _handleSwipeEnd(DragEndDetails details) {
-    final double vx = details.primaryVelocity ?? 0;
-    final double vy = details.velocity.pixelsPerSecond.dy;
-    if (vx.abs() < 200 || vx.abs() < vy.abs()) return;
-    _stepMonth((vx < 0 ? 1 : -1) * _scrollSign);
   }
 
   /// Component arithmetic, not Duration: adding 24 hours across a
@@ -317,10 +361,6 @@ class _CalendarScreenState extends State<CalendarScreen>
   void _shiftSelection(int days) {
     _selectDay(DateTime(
         _selectedDay.year, _selectedDay.month, _selectedDay.day + days));
-  }
-
-  void _settleSheet(double target) {
-    settleSheet(context, _sheetOpen, target);
   }
 
   KeyEventResult _handleKey(FocusNode node, KeyEvent event) {
@@ -342,8 +382,6 @@ class _CalendarScreenState extends State<CalendarScreen>
       _openEditor(null);
     } else if (key == LogicalKeyboardKey.keyT) {
       _goToToday();
-    } else if (key == LogicalKeyboardKey.escape && _sheetOpen.value > 0) {
-      _settleSheet(0);
     } else {
       return KeyEventResult.ignored;
     }
@@ -361,17 +399,47 @@ class _CalendarScreenState extends State<CalendarScreen>
       // out the whole calendar on every frame of a keyboard sliding in on
       // a screen above it.
       resizeToAvoidBottomInset: false,
-      body: SafeArea(
+      // The light (the gradient) stays where it is; the grain is painted
+      // part by part, so that under the scrolling weeks it can scroll with
+      // them while the bars above stay still.
+      body: MetalBackground(
         child: Focus(
           autofocus: true,
           onKeyEvent: _handleKey,
           child: Column(
             children: [
-              _header(c),
-              if (widget.sync.unsettledWith.isNotEmpty) _conflictBar(c),
-              _monthBar(c),
-              Divider(height: 1, thickness: 1, color: c.line),
-              Expanded(child: wide ? _wideBody(c) : _narrowBody(c)),
+              BrushedGrain(
+                child: SafeArea(
+                  bottom: false,
+                  child: Column(
+                    children: [
+                      _header(c),
+                      if (widget.sync.unsettledWith.isNotEmpty)
+                        _conflictBar(c),
+                      _monthBar(c),
+                      Divider(height: 1, thickness: 1, color: c.line),
+                    ],
+                  ),
+                ),
+              ),
+              Expanded(
+                // The system's strip at the bottom is the same size whether
+                // or not a keyboard is up (viewPadding, not padding): with
+                // padding, a keyboard rising over a screen on top shrank
+                // the calendar underneath, and closing it made the weeks
+                // jolt. On a phone the sheet runs down behind the strip.
+                child: wide
+                    ? SafeArea(
+                        top: false,
+                        maintainBottomViewPadding: true,
+                        child: _wideBody(c),
+                      )
+                    : SafeArea(
+                        top: false,
+                        bottom: false,
+                        child: _narrowBody(c),
+                      ),
+              ),
             ],
           ),
         ),
@@ -432,13 +500,14 @@ class _CalendarScreenState extends State<CalendarScreen>
           ),
           const Spacer(),
           IconButton(
-            // A chain link, not a refresh arrow: this links two devices.
-            icon: const Icon(Icons.link),
+            // Two arrows chasing each other: the usual sign for sync. (A
+            // chain link until 1.2, which most people read as "copy link".)
+            icon: const Icon(Icons.sync),
             tooltip: widget.sync.busy ? 'Syncing…' : 'Sync now',
             onPressed: widget.sync.busy ? null : _syncNow,
           ),
           IconButton(
-            icon: const Icon(Icons.tune),
+            icon: const Icon(Icons.settings_outlined),
             tooltip: 'Settings',
             onPressed: () => _openRoute(
               SettingsScreen(
@@ -467,14 +536,12 @@ class _CalendarScreenState extends State<CalendarScreen>
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: Insets.sm),
               child: Text(
-                '${_focusedMonth.year} '
-                '${monthNames[_focusedMonth.month - 1]}',
-                style: TextStyle(
-                  fontSize: 20,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: -0.2,
+                '${monthNames[_focusedMonth.month - 1]} '
+                '${_focusedMonth.year}',
+                style: numeralStyle(
+                  size: 20,
                   color: c.ink,
-                  fontFeatures: tabularFigures,
+                  weight: FontWeight.w700,
                 ),
               ),
             ),
@@ -485,10 +552,15 @@ class _CalendarScreenState extends State<CalendarScreen>
             tooltip: 'Previous month',
             onPressed: () => _stepMonth(-1),
           ),
-          IconButton(
-            icon: const Icon(Icons.circle, size: 8),
-            tooltip: 'Today',
+          // A word, not a dot: the control a calendar is used for most
+          // shouldn't have to be learnt.
+          OutlinedButton(
             onPressed: _goToToday,
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(0, 34),
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+            ),
+            child: const Text('Today'),
           ),
           IconButton(
             icon: const Icon(Icons.chevron_right),
@@ -510,6 +582,7 @@ class _CalendarScreenState extends State<CalendarScreen>
         selectedDay: _selectedDay,
         today: _today,
         eventCounts: _counts,
+        spans: _spans,
         weekStartsMonday: widget.settings.weekStartsMonday,
         colourWeekends: widget.settings.colourWeekends,
         holidays: widget.holidays.namesOn,
@@ -520,50 +593,28 @@ class _CalendarScreenState extends State<CalendarScreen>
       );
     }
 
-    final grid = MonthGrid(
-      // The key is what tells AnimatedSwitcher a different month arrived.
-      key: ValueKey<DateTime>(_focusedMonth),
-      month: _focusedMonth,
-      selectedDay: _selectedDay,
-      today: _today,
-      eventCounts: _counts,
-      weekStartsMonday: widget.settings.weekStartsMonday,
-      colourWeekends: widget.settings.colourWeekends,
-      holidays: widget.holidays.namesOn,
-      onSelect: _selectDay,
-    );
-
-    return Listener(
-      onPointerSignal: _handleWheel,
-      child: GestureDetector(
-        onHorizontalDragEnd: _handleSwipeEnd,
-        // Claims vertical drags so they do nothing. With only a horizontal
-        // recogniser listening, it won every drag, and the slight sideways
-        // drift of a vertical thumb swipe changed the month.
-        onVerticalDragUpdate: (_) {},
-        child: AnimatedSwitcher(
-          duration: Motion.of(context, Motion.month),
-          switchInCurve: Curves.easeOutCubic,
-          switchOutCurve: Curves.easeOutCubic,
-          layoutBuilder: (current, previous) => Stack(
-            fit: StackFit.expand,
-            children: [...previous, if (current != null) current],
+    return BrushedGrain(
+      child: PageTurner(
+        onTurn: _stepMonth,
+        reversed: widget.settings.pagingReversed,
+        // The month doesn't scroll, so an up-and-down swipe is taken here
+        // and does nothing, instead of turning the page by its drift.
+        holdVertical: true,
+        child: PageSwitcher(
+          direction: _lastDirection,
+          child: MonthGrid(
+            // The key is what tells the switcher a different month arrived.
+            key: ValueKey<DateTime>(_focusedMonth),
+            month: _focusedMonth,
+            selectedDay: _selectedDay,
+            today: _today,
+            eventCounts: _counts,
+            spans: _spans,
+            weekStartsMonday: widget.settings.weekStartsMonday,
+            colourWeekends: widget.settings.colourWeekends,
+            holidays: widget.holidays.namesOn,
+            onSelect: _selectDay,
           ),
-          transitionBuilder: (child, animation) {
-            final incoming = child.key == ValueKey<DateTime>(_focusedMonth);
-            final dx = (incoming ? 1 : -1) * _lastDirection * 0.03;
-            return FadeTransition(
-              opacity: animation,
-              child: SlideTransition(
-                position: Tween<Offset>(
-                  begin: Offset(dx, 0),
-                  end: Offset.zero,
-                ).animate(animation),
-                child: child,
-              ),
-            );
-          },
-          child: grid,
         ),
       ),
     );
@@ -574,252 +625,127 @@ class _CalendarScreenState extends State<CalendarScreen>
       children: [
         Expanded(
           child: LayoutBuilder(
-            builder: (context, constraints) => Stack(
-              children: [
-                Positioned.fill(
-                  child: _grid(math.max(
-                    24.0,
-                    (constraints.maxHeight - WeekdayHeader.height) / 6,
-                  )),
-                ),
-                Positioned(
-                  right: Insets.md,
-                  bottom: Insets.md,
-                  child: _fab(),
-                ),
-              ],
-            ),
+            builder: (context, constraints) => _grid(math.max(
+              24.0,
+              (constraints.maxHeight - WeekdayHeader.height) / 6,
+            )),
           ),
         ),
         VerticalDivider(width: 1, thickness: 1, color: c.line),
         SizedBox(
           width: 360,
-          child: Container(
-            color: c.surface,
-            child: DayEventList(
-              day: _selectedDay,
-              events: _events,
-              use24HourTime: widget.settings.use24HourTime,
-              holidays: widget.holidays.namesOn(_selectedDay),
-              onOpenEvent: _openEditor,
-              onAddEvent: () => _openEditor(null),
-            ),
+          child: EventPanel(
+            header: _dayBar(c),
+            day: _selectedDay,
+            events: _events,
+            previous: _lastEvents,
+            use24HourTime: widget.settings.use24HourTime,
+            scrollController: _dayList,
+            onOpen: _openEditor,
           ),
         ),
       ],
     );
   }
 
-  /// Phones and narrow windows: the grid on top, the sheet below it.
-  ///
-  /// At rest the sheet never covers the grid: the grid gets the height
-  /// above the sheet's resting height. Only when dragged open does the
-  /// sheet float over the grid, which dims behind it.
+  /// Phones and narrow windows: the grid on top, the event sheet below it,
+  /// as tall as the selected day's events need (see [EventSheet]). The
+  /// grid takes the rest: the paged month's rows grow and shrink with it,
+  /// while the continuous weeks keep their height and show more or fewer.
   Widget _narrowBody(KlhyetiColors c) {
+    final double bottomInset = MediaQuery.viewPaddingOf(context).bottom;
     return LayoutBuilder(
       builder: (context, constraints) {
-        final double h = constraints.maxHeight;
-        final double tallPeek = math.min(_peekWithEvents, h * _peekMaxFraction);
-        final double shortPeek = math.min(_peekEmpty, tallPeek);
-        final double expanded = h * _sheetMaxFraction;
-        // Continuous rows are sized so exactly six weeks fit above the
-        // taller resting sheet. They keep that height when the sheet rests
-        // low, which then simply shows more weeks.
-        final double rowHeight =
-            math.max(24.0, (h - tallPeek - WeekdayHeader.height) / 6);
-
-        return TweenAnimationBuilder<double>(
-          tween: Tween<double>(end: _restTall ? tallPeek : shortPeek),
-          duration: Motion.of(context, Motion.sheet),
-          curve: Curves.easeOutCubic,
-          builder: (context, peek, _) => Stack(
-            children: [
-              Positioned(
-                left: 0,
-                right: 0,
-                top: 0,
-                height: h - peek,
-                child: _grid(rowHeight),
-              ),
-              _dimmer(c),
-              _floatingFab(peek, expanded, h),
-              Positioned(
-                left: 0,
-                right: 0,
-                bottom: 0,
-                child: EventSheet(
-                  open: _sheetOpen,
-                  peekHeight: peek,
-                  expandedHeight: expanded,
-                  scrollController: _sheetList,
-                  child: _sheetBody(c),
-                ),
-              ),
-            ],
+        final double room = constraints.maxHeight - bottomInset;
+        final double sheetMax = math.max(
+          EventSheet.leastMaxHeight,
+          math.min(
+            room * _sheetMaxShare,
+            room - WeekdayHeader.height - 6 * _minRowHeight,
           ),
         );
-      },
-    );
-  }
+        final double rowHeight = math.max(
+          24.0,
+          (room - math.min(_referenceSheet, room * 0.4) -
+                  WeekdayHeader.height) /
+              6,
+        );
 
-  /// Dims the grid in step with how far the sheet is open; a tap on it
-  /// closes the sheet.
-  ///
-  /// While present it takes every touch meant for the grid, so it must be
-  /// gone whenever the sheet is closed. "Closed" is anything under 1 %:
-  /// an exact 0 is not guaranteed, and a near-zero value once left it in
-  /// place, invisible, and the calendar stopped scrolling.
-  Widget _dimmer(KlhyetiColors c) {
-    return Positioned.fill(
-      child: AnimatedBuilder(
-        animation: _sheetOpen,
-        builder: (context, _) {
-          final double t = _sheetOpen.value;
-          if (t < 0.01) return const SizedBox.shrink();
-          return GestureDetector(
-            onTap: () => _settleSheet(0),
-            child: ColoredBox(color: c.ink.withValues(alpha: 0.18 * t)),
-          );
-        },
-      ),
-    );
-  }
-
-  /// The add button rides just above the sheet and fades out once the
-  /// sheet is more than half open.
-  Widget _floatingFab(double peek, double expanded, double h) {
-    return AnimatedBuilder(
-      animation: _sheetOpen,
-      child: _fab(),
-      builder: (context, child) {
-        final double t = _sheetOpen.value;
-        final double sheetTop = peek + (expanded - peek) * t;
-        final bool hidden = t > 0.5;
-        return Positioned(
-          right: Insets.md,
-          bottom: math.min(sheetTop + Insets.md, h - 72),
-          child: IgnorePointer(
-            ignoring: hidden,
-            child: AnimatedOpacity(
-              opacity: hidden ? 0 : 1,
-              duration: Motion.of(context, Motion.press),
-              child: child,
+        return Column(
+          children: [
+            Expanded(child: _grid(rowHeight)),
+            EventSheet(
+              header: _dayBar(c),
+              day: _selectedDay,
+              events: _events,
+              previous: _lastEvents,
+              use24HourTime: widget.settings.use24HourTime,
+              maxHeight: sheetMax,
+              bottomInset: bottomInset,
+              scrollController: _dayList,
+              onOpen: _openEditor,
             ),
-          ),
+          ],
         );
       },
     );
   }
 
-  Widget _sheetBody(KlhyetiColors c) {
-    return Container(
-      decoration: BoxDecoration(
-        color: c.surface,
-        borderRadius: const BorderRadius.vertical(
-          top: Radius.circular(Radii.sheet),
-        ),
-        border: Border(top: BorderSide(color: c.line)),
-        boxShadow: Theme.of(context).brightness == Brightness.light
-            ? [
-                BoxShadow(
-                  color: c.ink.withValues(alpha: 0.08),
-                  blurRadius: 16,
-                  offset: const Offset(0, -2),
-                ),
-              ]
-            : null,
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: DayEventList(
-        day: _selectedDay,
-        events: _events,
-        use24HourTime: widget.settings.use24HourTime,
-        controller: _sheetList,
-        physics: const SheetScrollPhysics(),
-        onOpenEvent: _openEditor,
-        onAddEvent: () => _openEditor(null),
-        header: _sheetHeader(c),
-        showDateHeading: false,
-      ),
+  /// The selected day's bar, on the sheet and on the side panel: its date
+  /// and holidays, and the button that adds an event to it.
+  Widget _dayBar(KlhyetiColors c) {
+    return Row(
+      children: [
+        const SizedBox(width: Insets.md),
+        Expanded(child: _dayTitle(c)),
+        _addButton(c),
+        const SizedBox(width: Insets.sm),
+      ],
     );
   }
 
-  /// The grab bar, then the date (and any holiday) with the open/close
-  /// button beside it. Exactly [_peekEmpty] tall, so on an empty day the
-  /// resting sheet is this bar and nothing else.
-  Widget _sheetHeader(KlhyetiColors c) {
+  /// The selected day's date, and its holidays in vermilion under it.
+  Widget _dayTitle(KlhyetiColors c) {
     final holidays = widget.holidays.namesOn(_selectedDay);
-    return SizedBox(
-      height: _peekEmpty,
-      child: Column(
-        children: [
-          const SizedBox(height: Insets.sm),
-          Container(
-            width: 36,
-            height: 4,
-            decoration: BoxDecoration(
-              color: c.line,
-              borderRadius: BorderRadius.circular(2),
-            ),
+    return Column(
+      mainAxisAlignment: MainAxisAlignment.center,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          dayHeading(_selectedDay),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: 15,
+            fontWeight: FontWeight.w600,
+            color: c.ink,
           ),
-          Expanded(
-            child: Row(
-              children: [
-                const SizedBox(width: Insets.md),
-                Expanded(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        dayHeading(_selectedDay),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 15,
-                          fontWeight: FontWeight.w600,
-                          color: c.ink,
-                        ),
-                      ),
-                      if (holidays.isNotEmpty)
-                        Text(
-                          holidays.join(' · '),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(fontSize: 13, color: c.vermilion),
-                        ),
-                    ],
-                  ),
-                ),
-                // For people who would rather press a button than drag.
-                AnimatedBuilder(
-                  animation: _sheetOpen,
-                  builder: (context, _) {
-                    final bool open = _sheetOpen.value > 0.5;
-                    return IconButton(
-                      icon: Transform.rotate(
-                        angle: math.pi * _sheetOpen.value,
-                        child: const Icon(Icons.keyboard_arrow_up),
-                      ),
-                      tooltip: open ? 'Collapse' : 'Expand',
-                      onPressed: () => _settleSheet(open ? 0 : 1),
-                    );
-                  },
-                ),
-                const SizedBox(width: Insets.sm),
-              ],
-            ),
+        ),
+        if (holidays.isNotEmpty)
+          Text(
+            holidays.join(' · '),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(fontSize: 13, color: c.vermilion),
           ),
-        ],
-      ),
+      ],
     );
   }
 
-  Widget _fab() {
-    return FloatingActionButton(
+  /// Adds an event on the selected day. It sits in the day's own bar, next
+  /// to the date it adds to. (Until 1.2 it floated over the calendar and
+  /// covered the last day of the grid.)
+  Widget _addButton(KlhyetiColors c) {
+    return IconButton(
       onPressed: () => _openEditor(null),
       tooltip: 'Add event',
-      child: const Icon(Icons.add),
+      style: IconButton.styleFrom(
+        backgroundColor: c.ink,
+        foregroundColor: c.bg,
+        fixedSize: const Size(44, 44),
+        shape: const RoundedRectangleBorder(),
+      ),
+      icon: const Icon(Icons.add),
     );
   }
 }

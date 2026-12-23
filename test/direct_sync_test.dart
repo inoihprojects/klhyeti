@@ -17,6 +17,7 @@ import 'package:klhyeti/sync/sync_payload.dart';
 import 'package:klhyeti/sync/sync_reconciler.dart';
 import 'package:klhyeti/sync/sync_service.dart';
 import 'package:klhyeti/sync/tls_identity.dart';
+import 'package:klhyeti/sync/wire.dart';
 
 final DateTime day = DateTime(2026, 10, 7);
 
@@ -26,6 +27,9 @@ class Devices {
   final PeerRepository phonePeers;
   final PeerRepository deskPeers;
   final TlsIdentity deskIdentity;
+
+  /// How often the desk was asked whether it is free for a sync.
+  int begun = 0;
 
   Devices(this.phone, this.desk, this.phonePeers, this.deskPeers,
       this.deskIdentity);
@@ -56,8 +60,8 @@ class Devices {
     return Devices(phone, desk, phonePeers, deskPeers, deskIdentity);
   }
 
-  /// One sync session. Returns what each side made of it: the phone's
-  /// outcome, then the desk's.
+  /// One sync. Returns what each side made of it: the phone's outcome,
+  /// then the desk's, of its last connection.
   Future<(DirectSyncOutcome, DirectSyncOutcome?)> sync({
     Future<bool> Function(ReconcileResult result)? settle,
     bool deskBusy = false,
@@ -68,36 +72,46 @@ class Devices {
       deskIdentity.serverContext(),
     );
     final int port = server.port;
-    // The desk's failure is caught here, the moment it happens. Left
-    // until the phone's side has finished, it would count as an error
-    // nobody handled, and fail the test even when that failure was the
-    // point of it (a refused secret).
+    // A sync that settles conflicts connects a second time. The desk's
+    // failure is caught here, the moment it happens. Left until the
+    // phone's side has finished, it would count as an error nobody
+    // handled, and fail the test even when that failure was the point of
+    // it (a refused secret).
     Object? deskError;
-    final deskSide = server.first
-        .then(
-          (socket) => serveSync(
-            socket: socket,
-            repo: desk,
-            deviceName: 'Desk',
-            peers: deskPeers,
-            busy: deskBusy,
-          ),
-        )
-        .then<DirectSyncOutcome?>(
-          (outcome) => outcome,
-          onError: (Object error) {
-            deskError = error;
-            return null;
+    DirectSyncOutcome? onDesk;
+    final served = <Future<void>>[];
+    Future<void> serve(SecureSocket socket) async {
+      try {
+        onDesk = await serveSync(
+          socket: socket,
+          repo: desk,
+          deviceName: 'Desk',
+          peers: deskPeers,
+          begin: () {
+            begun++;
+            return !deskBusy;
           },
         );
-    final onPhone = await syncWithPeer(
-      repo: phone,
-      deviceName: 'Phone',
-      peer: (await phonePeers.all()).single,
-      endpoint: LanEndpoint(InternetAddress.loopbackIPv4, port),
-      settle: settle,
-    );
-    final onDesk = await deskSide;
+      } catch (error) {
+        deskError = error;
+      }
+    }
+
+    server.listen((socket) => served.add(serve(socket)),
+        onError: (Object _) {});
+    final DirectSyncOutcome onPhone;
+    try {
+      onPhone = await syncWithPeer(
+        repo: phone,
+        deviceName: 'Phone',
+        peer: (await phonePeers.all()).single,
+        endpoint: LanEndpoint(InternetAddress.loopbackIPv4, port),
+        settle: settle,
+      );
+    } finally {
+      await Future.wait(served);
+      await server.close();
+    }
     final failed = deskError;
     if (failed != null) throw failed;
     return (onPhone, onDesk);
@@ -256,6 +270,28 @@ void main() {
 
     await expectLater(d.sync(), throwsA(isA<DirectSyncFailure>()));
     expect(await d.phone.eventsForDay(day), isEmpty);
+    // Nor does it get to keep the desk busy.
+    expect(d.begun, 0);
+  });
+
+  test('something that accepts a connection and says nothing is given up on',
+      () async {
+    final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+    final accepted = <Socket>[];
+    server.listen(accepted.add);
+
+    await expectLater(
+      connectSecurely(
+        LanEndpoint(InternetAddress.loopbackIPv4, server.port),
+        within: const Duration(milliseconds: 300),
+        accept: (_) => true,
+      ),
+      throwsA(isA<SocketException>()),
+    );
+    for (final socket in accepted) {
+      socket.destroy();
+    }
+    await server.close();
   });
 
   test('a device showing the wrong certificate is not talked to',

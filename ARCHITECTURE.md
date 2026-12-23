@@ -18,7 +18,9 @@ Every event has:
 - `id` (UUID v4) — stable identity. Generated once, on the device where the
   event is created, and never regenerated. This is what lets both devices
   recognize "this is the same event" across syncs.
-- `title`, `description`, `location`, `startAt`, `endAt`, `allDay`
+- `title`, `description`, `location`, `startAt`, `endAt`, `allDay`. An
+  all-day event has no times of its own; noon stands in for them, so that
+  a clock change or another time zone doesn't move it to the next day.
 - `rrule` and `exdates` — for a repeating event, its rule and the dates
   left out of it (`lib/models/recurrence.dart`); empty for a one-off.
   The rule is a small subset of iCalendar's RRULE: every N days, weeks
@@ -38,8 +40,8 @@ Every event has:
 - `originDeviceId` — which device last wrote this row. Informational.
 - `rev` and `history` — a random id for this version, and the ids of the
   versions it was made on top of, newest first (the last 32). Every edit,
-  deletion, skipped date and settled conflict makes a new `rev` and pushes the old one
-  onto `history`. This, not the clock, is how sync tells a newer copy
+  deletion, skipped date and settled conflict makes a new `rev` and pushes
+  the old one onto `history`. This, not the clock, is how sync tells a newer copy
   from a conflicting one (`lib/models/revision.dart`). Events saved
   before revisions existed get a `rev` worked out from their id and
   `updatedAt`, so every device gives the same old version the same one.
@@ -47,7 +49,10 @@ Every event has:
 Stored locally in SQLite (via `sqflite` / `sqflite_common_ffi`) in the app's
 private data folder, not the user's Documents. Android uses the SQLite
 built into the system; the Windows and Linux builds carry their own copy
-(from the `sqlite3` package), so nothing needs to be installed.
+(from the `sqlite3` package), so nothing needs to be installed. Android's
+automatic backup to the user's cloud account is switched off
+(`tool/post_create.sh`): it would copy the events, and the keys devices
+are paired with, off the device.
 
 ## Sync protocol (transport-agnostic)
 
@@ -78,15 +83,19 @@ Reconciling an incoming payload, event by event:
    newer; keep it.
 3. Theirs has ours in its history -> theirs was made on top of ours;
    take it.
-4. Neither, but the content agrees -> both made the same edit. Both
-   devices settle on the lower of the two revs, with the other in its
-   history, so they converge without asking.
+4. Neither, but the content agrees -> both made the same edit. It gets
+   one new `rev`, worked out from the two alone and so the same on both
+   devices, with both of theirs in its history: they converge without
+   asking. (Until 1.2 one of the two revs was kept and given the other's
+   history. But a rev's history must never change once made: in rare
+   cases two devices then each held the other's version for the older.)
 5. Neither -> a real conflict: both were edited independently. Don't
    overwrite. Show the two devices' versions side by side and let the
-   user pick: "Keep newest" gives every conflict to the device edited
-   most recently, and a manual mode lets single events be flipped. The
-   chosen version is saved as a new rev whose history holds *both*
-   sides, so every device, whichever side it holds, takes it as newer.
+   user pick one version of each pair. Each pair starts on its newer
+   version by the two clocks: only a suggestion, since nothing is
+   written until the user settles. The chosen version is saved as a new
+   rev whose history holds *both* sides, so every device, whichever
+   side it holds, takes it as newer.
 
 Unsettled conflicts change nothing and are found again by the next sync.
 None of this depends on the devices' clocks agreeing, and it holds for
@@ -121,19 +130,23 @@ devices are never on the same network at the same time.
   screen; each listens while it is open. One connects to the other's
   address. They exchange certificates and a random number each, the
   connecting device committing to its number before it sees the other's,
-  and both show a six-character hexadecimal code derived from all four. If the users
-  confirm the codes match, each device stores the other's certificate and
-  a shared 32-byte secret. From then on a connection is trusted only if
+  and both show a six-character hexadecimal code derived from all four.
+  If the users confirm the codes match, each device stores the other's
+  certificate and a shared 32-byte secret. From then on a connection is
+  trusted only if
   the listening device presents exactly that certificate and the
   connecting device sends that secret inside the encrypted connection.
 - **Transfer** (`lib/sync/direct_sync.dart`). The other device connects,
   accepting only the certificate stored at pairing, and sends the shared
   secret. The listening device sends everything it has; the connecting
-  device reconciles it exactly as it would a sync file (its user may
-  settle conflicts there and then) and sends back everything it then
-  has; the listening device takes each version made on top of its own
-  (`acceptMerged`). Conflicts left unsettled stay conflicts on both, to
-  be settled on either. A device busy with another sync answers "busy";
+  device reconciles it exactly as it would a sync file and sends back
+  everything it then has; the listening device takes each version made on
+  top of its own (`acceptMerged`). Only then, with the connection closed,
+  is the connecting device's user shown any conflicts, and what they
+  settle goes over in a second exchange, so nobody's thinking keeps the
+  other device busy. Conflicts left unsettled stay conflicts on both, to
+  be settled on either. Each device applies what it received in one
+  database transaction. A device busy with another sync answers "busy";
   the caller waits a random moment and tries again, so two devices that
   start at once don't keep refusing each other.
 - **When** (`lib/sync/sync_service.dart`). While Klhyeti is open (on
@@ -144,6 +157,18 @@ devices are never on the same network at the same time.
   also syncs when the app opens and a few seconds after each change made
   on the device, and leaves any conflicts for the user rather than
   interrupting.
+- **Finding a device that moved** (`lib/sync/finder.dart`). A sync that
+  can't reach a device where it was last seen asks the local network
+  once, by UDP broadcast on the sync port's number, "where are you?".
+  The question holds a fresh random number, the time, and per device
+  looked for a tag: an HMAC of the number and time keyed with the
+  pairing's secret. Only the device holding that secret can recognise
+  its tag, and only it answers, to the asker alone, with a proof made
+  the same way. Nothing names a device and no two questions look alike;
+  the secret never travels. The sync that follows is the usual pinned
+  TLS one. **Find devices** on the sync screen asks on request. On
+  Android, Wi-Fi drops broadcasts unless an app holds a multicast lock,
+  so Klhyeti holds one while it listens (`tool/MainActivity.kt`).
 - The file transport stays as the fallback (captive networks, client
   isolation on the Wi-Fi router, devices on different subnets and
   firewalls all break direct connections — this is common enough that

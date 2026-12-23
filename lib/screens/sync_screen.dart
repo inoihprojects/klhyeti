@@ -16,8 +16,8 @@ import '../widgets/settings_rows.dart' show sectionLabel;
 import 'conflict_resolution_screen.dart';
 import 'pair_screen.dart';
 
-/// Managing sync (Settings → Sync): paired devices, pairing, syncing with
-/// one device at a typed address, and the sync file.
+/// Managing sync (Settings → Sync): paired devices, finding the ones that
+/// moved, pairing, syncing with one device, and the sync file.
 class SyncScreen extends StatefulWidget {
   final EventRepository repo;
   final SettingsRepository settings;
@@ -47,6 +47,8 @@ class _SyncScreenState extends State<SyncScreen> {
   void initState() {
     super.initState();
     widget.sync.addListener(_redraw);
+    // This device's addresses, read now: they change with the network.
+    widget.sync.refresh();
     _loadPaired();
   }
 
@@ -99,7 +101,7 @@ class _SyncScreenState extends State<SyncScreen> {
           children: [
             Row(
               children: [
-                Icon(Icons.link, size: 18, color: c.ink3),
+                Icon(Icons.sync, size: 18, color: c.ink3),
                 const SizedBox(width: Insets.sm),
                 Expanded(
                   child: Text(
@@ -136,7 +138,7 @@ class _SyncScreenState extends State<SyncScreen> {
                               device.address ?? 'Address not known yet',
                               style: TextStyle(
                                 fontSize: 13,
-                                color: c.ink3,
+                                color: c.ink2,
                                 fontFeatures: tabularFigures,
                               ),
                             ),
@@ -155,15 +157,17 @@ class _SyncScreenState extends State<SyncScreen> {
                     ],
                   ),
                 ),
-            if (_paired.isNotEmpty) ...[
-              Text(
-                'The sync button on the calendar syncs with all of them. '
-                'Sync here with one, or give a new address if it has moved.',
-                style: body,
-              ),
-              const SizedBox(height: Insets.md),
-            ],
             const SizedBox(height: Insets.sm),
+            if (_paired.isNotEmpty) ...[
+              // Syncing finds a device that moved by itself; this asks on
+              // demand, and shows where each one is now.
+              OutlinedButton.icon(
+                icon: const Icon(Icons.search),
+                label: const Text('Find devices'),
+                onPressed: _busy ? null : _find,
+              ),
+              const SizedBox(height: Insets.sm),
+            ],
             OutlinedButton.icon(
               icon: const Icon(Icons.add),
               label: const Text('Pair a device'),
@@ -198,19 +202,14 @@ class _SyncScreenState extends State<SyncScreen> {
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
   }
 
-  /// Shows the conflict screen; true once the user has settled them.
   Future<bool> _settle(ReconcileResult result) async {
     if (!mounted) return false;
-    final settled = await Navigator.of(context).push<bool>(
-      MaterialPageRoute<bool>(
-        builder: (_) => ConflictResolutionScreen(
-          repo: widget.repo,
-          settings: widget.settings,
-          result: result,
-        ),
-      ),
+    return ConflictResolutionScreen.show(
+      context,
+      repo: widget.repo,
+      settings: widget.settings,
+      result: result,
     );
-    return settled == true;
   }
 
   // --- Paired devices ---------------------------------------------------
@@ -305,57 +304,49 @@ class _SyncScreenState extends State<SyncScreen> {
     );
   }
 
+  /// Asks the network where every paired device is now, and says which
+  /// answered. Their new addresses show in the list.
+  Future<void> _find() async {
+    _setWorking(true);
+    try {
+      final found = await widget.sync.find();
+      if (!mounted) return;
+      final here = [
+        for (final device in _paired)
+          if (found.containsKey(device.deviceId)) device.name,
+      ];
+      final silent = [
+        for (final device in _paired)
+          if (!found.containsKey(device.deviceId)) device.name,
+      ];
+      _say([
+        if (here.isNotEmpty) 'Found ${quotedNames(here)}.',
+        if (silent.isNotEmpty)
+          'No answer from ${quotedNames(silent)}: Klhyeti has to be open '
+              'there, on the same network.',
+      ].join(' '));
+    } finally {
+      _setWorking(false);
+      await _loadPaired();
+    }
+  }
+
+  /// Syncs with [device]: where it was last reached; if nothing is there,
+  /// wherever it answers from when the network is asked; failing that,
+  /// wherever the user says.
   Future<void> _syncWith(PairedDevice device) async {
     _setWorking(true);
     try {
-      String? text = device.address;
-      // First the address it was last reached at; if that fails, ask,
-      // since addresses on a local network change.
-      for (var attempt = 0; attempt < 2; attempt++) {
-        if (!mounted) return;
-        if (text == null || attempt == 1) {
-          text = await _askAddress(device, text);
-          if (!mounted || text == null) return;
-        }
-        final endpoint = parseLanEndpoint(text);
-        if (endpoint == null) {
-          _say('That is not an address on the local network.');
-          return;
-        }
-        try {
-          final outcome = await widget.sync.syncWith(
-            device,
-            endpoint,
-            settle: _settle,
-          );
-          if (!mounted) return;
-          final there = outcome.changedThere;
-          if (outcome.unsettled != null) {
-            _say('Synced with "${device.name}". Conflicts left for later.');
-          } else if (outcome.changedHere == 0 && there == 0) {
-            _say('"${device.name}" and this device already match.');
-          } else {
-            _say('Synced with "${device.name}": '
-                '${_events(outcome.changedHere)} changed here'
-                '${there == null ? '' : ', ${_events(there)} there'}.');
-          }
-          return;
-        } on IOException catch (e) {
-          // Nothing there, or something that isn't this device (a
-          // HandshakeException: it showed the wrong certificate). Either
-          // way the address is wrong, so ask once before giving up.
-          if (attempt == 1) {
-            if (mounted) {
-              _say(e is HandshakeException
-                  ? 'Something answered at that address, but it is not '
-                      '"${device.name}". Nothing was sent.'
-                  : 'Could not reach "${device.name}". Is Klhyeti open '
-                      'there, on the same network?');
-            }
-            return;
-          }
-        }
-      }
+      final String? known = device.address;
+      if (known != null && await _syncAt(device, known, last: false)) return;
+      if (!mounted) return;
+      final String? found = (await widget.sync.find([device]))[device.deviceId];
+      if (!mounted) return;
+      if (found != null && await _syncAt(device, found, last: false)) return;
+      if (!mounted) return;
+      final String? typed = await _askAddress(device, found ?? known);
+      if (!mounted || typed == null) return;
+      await _syncAt(device, typed, last: true);
     } on TimeoutException {
       if (mounted) _say('"${device.name}" stopped answering.');
     } catch (e) {
@@ -365,6 +356,49 @@ class _SyncScreenState extends State<SyncScreen> {
     } finally {
       _setWorking(false);
       await _loadPaired();
+    }
+  }
+
+  /// Syncs with [device] at the address [text]. False when nothing that is
+  /// [device] answered there, so that the caller can look elsewhere; when
+  /// [last], it says so instead, and returns true like every other end.
+  Future<bool> _syncAt(
+    PairedDevice device,
+    String text, {
+    required bool last,
+  }) async {
+    final endpoint = parseLanEndpoint(text);
+    if (endpoint == null) {
+      if (last) _say('That is not an address on the local network.');
+      return last;
+    }
+    try {
+      final outcome =
+          await widget.sync.syncWith(device, endpoint, settle: _settle);
+      if (!mounted) return true;
+      final there = outcome.changedThere;
+      if (outcome.unsettled != null) {
+        _say('Synced with "${device.name}". Conflicts left for later.');
+      } else if (outcome.changedHere == 0 && there == 0) {
+        _say('"${device.name}" and this device already match.');
+      } else {
+        _say('Synced with "${device.name}": '
+            '${_events(outcome.changedHere)} changed here'
+            '${there == null ? '' : ', ${_events(there)} there'}.');
+      }
+      return true;
+    } on IOException catch (e) {
+      // Nothing there, or something that isn't this device (a
+      // HandshakeException: it showed the wrong certificate).
+      if (!last) return false;
+      if (mounted) {
+        _say(e is HandshakeException
+            ? 'Something answered at that address, but it is not '
+                '"${device.name}". Nothing was sent.'
+            : 'Could not reach "${device.name}". Is Klhyeti open there, on '
+                'the same network?');
+      }
+      return true;
     }
   }
 
@@ -391,7 +425,6 @@ class _SyncScreenState extends State<SyncScreen> {
     try {
       final result = await _fileSync.importFromFile();
       if (!mounted || result == null) return;
-      if (result.totalApplied > 0) widget.repo.markSynced();
       if (result.conflicts.isEmpty) {
         _say(
           'Synced: ${result.totalApplied} changed, '

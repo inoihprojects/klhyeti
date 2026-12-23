@@ -9,6 +9,7 @@ import '../data/settings_repository.dart';
 import '../sync/lan_address.dart';
 import '../sync/pairing.dart';
 import '../sync/tls_identity.dart';
+import '../sync/wire.dart' show connectSecurely;
 import '../theme/tokens.dart';
 
 enum _Stage { preparing, waiting, connecting, comparing, finishing }
@@ -144,12 +145,10 @@ class _PairScreenState extends State<PairScreen> {
       // have nothing to check it against yet. The code the users compare
       // next is what proves it is the right one, and from then on the
       // certificate seen now is the only one accepted.
-      final socket = await SecureSocket.connect(
-        endpoint.address,
-        endpoint.port,
-        context: SecurityContext(withTrustedRoots: false),
-        onBadCertificate: (_) => true,
-        timeout: const Duration(seconds: 8),
+      final socket = await connectSecurely(
+        endpoint,
+        within: const Duration(seconds: 8),
+        accept: (_) => true,
       );
       return PairingSession.connect(
         socket,
@@ -210,7 +209,7 @@ class _PairScreenState extends State<PairScreen> {
       setState(() {
         _session = null;
         _stage = _Stage.waiting;
-        _message = 'The other device did not confirm, so nothing was paired.';
+        _message = 'The other device did not confirm. Nothing was paired.';
       });
       return;
     }
@@ -224,7 +223,7 @@ class _PairScreenState extends State<PairScreen> {
       _stage = _Stage.waiting;
       _message = 'Nothing was paired. If the two codes really were '
           'different, something on this network is interfering: try '
-          'another network or a phone hotspot.';
+          'another network.';
     });
     await session?.cancel();
   }
@@ -257,10 +256,9 @@ class _PairScreenState extends State<PairScreen> {
 
     final body = TextStyle(fontSize: 14, color: c.ink2, height: 1.45);
     final label = TextStyle(
-      fontSize: 12,
+      fontSize: 13,
       fontWeight: FontWeight.w600,
-      letterSpacing: 0.6,
-      color: c.ink3,
+      color: c.ink2,
     );
 
     return ListView(
@@ -272,7 +270,7 @@ class _PairScreenState extends State<PairScreen> {
           style: body,
         ),
         const SizedBox(height: Insets.lg),
-        Text('THIS DEVICE\'S ADDRESS', style: label),
+        Text('This device\'s address', style: label),
         const SizedBox(height: Insets.sm),
         if (server == null)
           Text(
@@ -298,7 +296,7 @@ class _PairScreenState extends State<PairScreen> {
               ),
             ),
         const SizedBox(height: Insets.lg),
-        Text('THE OTHER DEVICE\'S ADDRESS', style: label),
+        Text('The other device\'s address', style: label),
         const SizedBox(height: Insets.sm),
         TextField(
           controller: _addressField,
@@ -331,7 +329,7 @@ class _PairScreenState extends State<PairScreen> {
         Text(
           'This device accepts a connection only while this screen is '
           'open, and only from an address on the local network.',
-          style: TextStyle(fontSize: 13, color: c.ink3, height: 1.45),
+          style: TextStyle(fontSize: 13, color: c.ink2, height: 1.45),
         ),
       ],
     );
